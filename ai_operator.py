@@ -193,12 +193,17 @@ def local_picker_confirm_step(page, history):
     return None
 
 
+def schedule_guide_visible(page):
+    text = re.sub(r'\s+', '', page.get('text', ''))
+    return '点击进入机器人【排班任务】' in text
+
+
 def local_schedule_icon_step(goal, page, history):
-    if '排班列表' not in goal or '右上角' not in goal or robot_home(page):
+    if '排班列表' not in goal or '右上角' not in goal or robot_home(page) or schedule_guide_visible(page):
         return None
     if any(s.get('origin') == 'local_schedule_icon' for s in history):
         return None
-    executed = [s for s in history if s.get('result') == 'executed']
+    executed = [s for s in history if s.get('result') == 'executed' and s.get('origin') != 'local_schedule_guide']
     if not executed or executed[-1].get('label') != '排班列表':
         return None
     candidates = []
@@ -231,6 +236,15 @@ def local_guide_step(evidence):
     controls = evidence['controls']
     text = evidence.get('text', '')
     skips = [c for c in controls if c.get('text','').strip().casefold() in {'skip','跳过','スキップ'} and not c.get('blocked')]
+    if schedule_guide_visible(evidence):
+        acknowledgements = [
+            c for c in controls
+            if c['id'].startswith('w') and c.get('text', '').strip() == '我知道了' and not c.get('blocked')
+        ]
+        if len(acknowledgements) == 1:
+            return {'action':'tap','target':acknowledgements[0]['id'],'origin':'local_schedule_guide',
+                    'reason':'先关闭遮挡排班入口的指引，再重新读取排班列表。'}
+        return {'action':'blocked','origin':'local_schedule_guide','reason':'排班指引仍可见，无法唯一确认「我知道了」按钮。'}
     coachmark = re.search(r'click (?:to|here)|点击.*(?:返回|进入)|新手引导',text,re.I)
     if len(skips)==1 and coachmark:
         return {'action':'tap','target':skips[0]['id'],'origin':'local_guide'}

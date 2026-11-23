@@ -29,6 +29,29 @@ class StatisticsFastPathTests(unittest.TestCase):
         self.assertIsNone(local_statistics_step('仅查看今日',page,[]))
 
 class ScheduleIconTests(unittest.TestCase):
+    def test_schedule_guide_is_dismissed_before_using_fresh_header_target(self):
+        from ai_operator import local_guide_step, local_schedule_icon_step
+        goal = '进入排班列表点击右上角图标'
+        history = [{'action':'tap','label':'排班列表','result':'executed'}]
+        overlay = {'viewport_width':360, 'text':'排班列表\n点击进入机器人 【排班任务】',
+                   'controls':[{'id':'w1','text':'无文字图标 内嵌图片，位置301,-1'},
+                               {'id':'w2','text':'我知道了'}]}
+        self.assertIsNone(local_schedule_icon_step(goal, overlay, history))
+        decision = local_guide_step(overlay)
+        self.assertEqual(decision['target'], 'w2')
+        history.append(dict(decision, label='我知道了', result='executed'))
+        page = {'viewport_width':360, 'text':'排班列表',
+                'controls':[{'id':'w0','text':'无文字图标 内嵌图片，位置301,-1'}]}
+        self.assertIsNone(local_guide_step(page))
+        self.assertEqual(local_schedule_icon_step(goal, page, history)['target'], 'w0')
+
+    def test_schedule_guide_with_ambiguous_acknowledgement_blocks_click(self):
+        from ai_operator import local_guide_step
+        controls = [{'id': ident, 'text':'我知道了'} for ident in ('w1', 'w2')]
+        self.assertIsNone(local_guide_step({'text':'其他提示', 'controls':controls}))
+        decision = local_guide_step({'text':'点击进入机器人【排班任务】', 'controls':controls})
+        self.assertEqual(decision['action'], 'blocked')
+
     def test_header_icon_not_month_arrow(self):
         from ai_operator import local_schedule_icon_step
         page={'viewport_width':360,'controls':[{'id':'w0','text':'无文字图标 内嵌图片，位置301,-1'},{'id':'w3','text':'无文字图标 内嵌图片，位置223,57'}]}
