@@ -35,7 +35,32 @@ class AndroidVisual:
             text=self.run(['shell','dumpsys','activity','activities'])
             lines=[s for s in text.splitlines() if 'topResumedActivity=' in s or 'mResumedActivity:' in s]
         if not any(re.search(r'(?<![\w.])'+re.escape(expected)+r'/',s) for s in lines):
+            activities=text if 'topResumedActivity=' in text else self.run(['shell','dumpsys','activity','activities'])
+            resumed=[s for s in activities.splitlines() if 'topResumedActivity=' in s or 'mResumedActivity:' in s]
+            if self.owned_document_save(activities):
+                self.explorer.log('已确认系统文件保存窗口由被测 App 打开且返回同一 App。')
+                return
+            component='com.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerActivity'
+            if any(component in s for s in resumed):
+                for block in re.split(r'(?=\s+\* Hist\s+#)',activities):
+                    if (component in block and 'launchedFromPackage='+expected+' ' in block
+                            and re.search(r'resultTo=ActivityRecord\{[^\n]*\b'+re.escape(expected)+r'/',block)):
+                        self.explorer.log('已确认系统照片选择器由被测 App 打开且返回同一 App。')
+                        return
             raise ValueError('ADB 未确认前台为被测 App，未点击')
+    def owned_document_save(self,activities=None):
+        expected=getattr(self.explorer,'app_package','')
+        if not expected:return False
+        if activities is None:activities=self.run(['shell','dumpsys','activity','activities'])
+        component='com.android.documentsui/.picker.PickActivity'
+        resumed=[s for s in activities.splitlines() if 'topResumedActivity=' in s or 'mResumedActivity:' in s]
+        if not any(component in s for s in resumed):return False
+        for block in re.split(r'(?=\s+\* Hist\s+#)',activities):
+            if (component in block and 'launchedFromPackage='+expected+' ' in block
+                    and re.search(r'Intent \{[^\n]*act=android.intent.action.CREATE_DOCUMENT\b[^\n]*cmp='+re.escape(component),block)
+                    and re.search(r'resultTo=ActivityRecord\{[^\n]*\b'+re.escape(expected)+r'/',block)):
+                return True
+        return False
     @__import__('runtime_metrics').timed('visual_capture')
     def screenshot(self):
         data=self.run(['exec-out','screencap','-p'],binary=True)
@@ -62,6 +87,68 @@ class AndroidVisual:
         self.foreground()
         self.explorer.log('检测到退回系统桌面，已重新打开被测 App；重新观察当前页面，不重放业务操作。')
         return True
+
+    def return_from_app_settings(self):
+        """Return only from this app's own, explicitly launched details intent."""
+        expected=getattr(self.explorer,'app_package','')
+        if not re.fullmatch(r'[A-Za-z0-9_.]+',expected):return False
+        dump=self.run(['shell','dumpsys','activity','activities'])
+        resumed=[s for s in dump.splitlines() if 'topResumedActivity=' in s or 'mResumedActivity:' in s]
+        record=next((re.search(r'ActivityRecord\{([^\s}]+).*?com\.android\.settings/[^\s}]+',s) for s in resumed if 'com.android.settings/' in s),None)
+        if not record:return False
+        owned=False
+        for block in re.split(r'(?=\s+\* Hist\s+#)',dump):
+            if ('ActivityRecord{'+record[1]+' ' in block and 'launchedFromPackage='+expected+' ' in block
+                    and 'act=android.settings.APPLICATION_DETAILS_SETTINGS' in block
+                    and re.search(r'dat=package:'+re.escape(expected)+r'(?:\s|})',block)):
+                owned=True;break
+        if not owned:return False
+        self.explorer._last_owned_settings_frame=self.screenshot()
+        self.run(['shell','input','keyevent','4'])
+        self.control.sleep(.4)
+        self.foreground()
+        self.explorer.log('已核对本App发起的专属系统应用详情页，并仅执行返回；未修改权限。')
+        return True
+
+    def log_upload_callback(self,since):
+        """Observe this app's explicit upload callback without exposing log bodies."""
+        import time
+        if not isinstance(since,(int,float)):return None
+        package=getattr(self.explorer,'app_package','')
+        if not re.fullmatch(r'[A-Za-z0-9_.]+',package):return None
+        pids=self.run(['shell','pidof',package]).split()
+        if len(pids)!=1 or not pids[0].isdigit():return None
+        lines=self.run(['logcat','--pid='+pids[0],'-v','epoch','-d','-t','1000']).splitlines()
+        matches=[]
+        for line in lines:
+            stamp=re.match(r'\s*(\d+\.\d+)',line)
+            if not stamp or not since-2<=float(stamp[1])<=time.time()+5:continue
+            if '提交日志 sucdess' in line:matches.append({'success':True,'epoch_ms':int(float(stamp[1])*1000),'source':'app_log_upload_callback'})
+            elif '提交日志fail' in line:
+                failure={'success':False,'epoch_ms':int(float(stamp[1])*1000),'source':'app_log_upload_callback'}
+                code=re.search(r'提交日志fail\s+(-?\d+)',line)
+                if code:failure['error_code']=int(code[1])
+                matches.append(failure)
+        if matches:return matches[-1]
+        # Some builds persist Dio results but do not emit Flutter print to logcat.
+        # Read only this debug app's current log; return no parameters or bodies.
+        import datetime
+        clock=self.run(['shell','date','+%F_%z']).strip().split('_')
+        if len(clock)!=2 or not re.fullmatch(r'\d{4}-\d{2}-\d{2}',clock[0]) or not re.fullmatch(r'[+-]\d{4}',clock[1]):return None
+        text=self.run(['shell','run-as',package,'tail','-n','600','app_flutter/logs/'+clock[0]+'.log'])
+        endpoint='/api/merchant/mobile/log/v1/save'
+        for line in text.splitlines():
+            if endpoint not in line or not re.search(r'返回\s*=>',line):continue
+            stamp=re.match(r'\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\]',line)
+            response=re.split(r'返回\s*=>',line)[-1]
+            code=re.search(r'code["\\\s:=]+(-?\d+)',response)
+            if not stamp or not code:continue
+            epoch=datetime.datetime.strptime(stamp[1]+' '+clock[1],'%Y-%m-%d %H:%M:%S %z').timestamp()
+            if not since-2<=epoch<=time.time()+5:continue
+            business_code=int(code[1])
+            matches.append({'success':business_code in (0,610000),'business_code':business_code,'epoch_ms':int(epoch*1000),
+                            'source':'app_file_http_response','endpoint':endpoint})
+        return matches[-1] if matches else None
     @__import__('runtime_metrics').timed('visual_tap')
     def tap(self,x,y):
         monitor=getattr(self.explorer,'diagnostics_monitor',None)
@@ -79,15 +166,21 @@ class AndroidVisual:
     def hide_keyboard_if_visible(self):
         """Use IME state, never guess from the screenshot or send BACK blindly."""
         state=self.run(['shell','dumpsys','input_method'])
-        if not re.search(r'\b(?:mInputShown|mIsInputViewShown|isInputViewShown)=true\b',state):return False
+        requested=re.search(r'\bmInputShown=(true|false)\b',state)
+        if requested and requested.group(1)=='false':return False
+        view_state=re.search(r'\b(?:mIsInputViewShown|isInputViewShown)=(true|false)\b',state)
+        if not (view_state.group(1)=='true' if view_state else re.search(r'\bmInputShown=true\b',state)):return False
+        ime_sources=lambda dump:re.findall(r'InsetsSource[^\n]*\btype=(?:ime|secIme)\b[^\n]*',dump)
+        window=self.run(['shell','dumpsys','window'])
+        if not any(re.search(r'\bvisible=true\b',s) for s in ime_sources(window)):return False
         self.foreground()
         self.run(['shell','input','keyevent','4'])
-        after=self.run(['shell','dumpsys','input_method'])
-        hidden=bool(re.search(r'\b(?:mInputShown|mIsInputViewShown|isInputViewShown)=false\b',after)) and not re.search(r'\b(?:mInputShown|mIsInputViewShown|isInputViewShown)=true\b',after)
+        after=ime_sources(self.run(['shell','dumpsys','window']))
+        hidden=bool(after) and not any(re.search(r'\bvisible=true\b',s) for s in after)
         self.explorer.log('本地键盘处理：已确认键盘显示，收起结果=%s；后续重新截图。'%hidden)
         return hidden
 
-    def input_search(self,text):
+    def input_search(self,text,incremental=False):
         """Unicode input through the explicit test IME; restore user's keyboard."""
         import base64
         ime='com.devicecheck.input/.TestIME'
@@ -105,9 +198,14 @@ class AndroidVisual:
             self.foreground()
             # Clear only the already focused, visually located store search field.
             self.run(['shell','am','broadcast','-p','com.devicecheck.input','-a','com.devicecheck.input.CLEAR'])
-            payload=base64.b64encode(text.encode('utf-8')).decode('ascii')
-            output=self.run(['shell','am','broadcast','-p','com.devicecheck.input','-a','com.devicecheck.input.TEXT','--es','msg',payload])
-            if 'result=1' not in output:raise ValueError('测试输入法未确认输入成功，未继续选择门店')
+            # Remote selects can consume their first query as initialization.
+            # Two real IME commits preserve normal input events and exact final text.
+            chunks=[text[:-1],text[-1:]] if incremental and len(text)>1 else [text]
+            for index,chunk in enumerate(chunks):
+                payload=base64.b64encode(chunk.encode('utf-8')).decode('ascii')
+                output=self.run(['shell','am','broadcast','-p','com.devicecheck.input','-a','com.devicecheck.input.TEXT','--es','msg',payload])
+                if 'result=1' not in output:raise ValueError('测试输入法未确认输入成功，未继续选择门店')
+                if index<len(chunks)-1:self.control.sleep(.6)
         finally:
             # Cleanup must run even when the job was cancelled.
             saved_control=self.control

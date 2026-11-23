@@ -17,6 +17,8 @@ def record(scope,operation,ok,duration):
     with closing(connect()) as db,db:
         db.execute('CREATE TABLE IF NOT EXISTS operations(scope TEXT,operation TEXT,count INTEGER,failures INTEGER,total_ms REAL,PRIMARY KEY(scope,operation))')
         db.execute('INSERT INTO operations VALUES(?,?,1,?,?) ON CONFLICT(scope,operation) DO UPDATE SET count=count+1,failures=failures+excluded.failures,total_ms=total_ms+excluded.total_ms',(scope,operation,int(not ok),duration))
+    import cloud_memory
+    cloud_memory.notify()
 
 
 def navigation(scope,key,value=None):
@@ -25,6 +27,8 @@ def navigation(scope,key,value=None):
         if value is not None:
             db.execute('INSERT OR REPLACE INTO navigation VALUES(?,?,?,?)',(scope,key,json.dumps(value,ensure_ascii=False),time.time()))
             db.execute('DELETE FROM navigation WHERE rowid NOT IN (SELECT rowid FROM navigation ORDER BY updated DESC LIMIT 512)')
+            import cloud_memory
+            cloud_memory.notify()
             return
         row=db.execute('SELECT value FROM navigation WHERE scope=? AND key=?',(scope,key)).fetchone()
         return json.loads(row[0]) if row else None

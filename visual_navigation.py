@@ -39,13 +39,13 @@ def _frame_matches(before, after, center):
         if a.size != b.size:return False
         a=a.convert('RGB');b=b.convert('RGB');w,h=a.size
         x,y=center
-        if y < h*.06:return False
+        if y < h*.04:return False
         def changed(box):
             left=a.crop(box);right=b.crop(box)
             diff=ImageChops.difference(left,right)
             return sum(max(pixel)>35 for pixel in diff.getdata()) / max(1,diff.width*diff.height)
         radius=max(16,int(min(w,h)*.04))
-        target=(max(0,int(x)-radius),max(int(h*.06),int(y)-radius),min(w,int(x)+radius),min(h,int(y)+radius))
+        target=(max(0,int(x)-radius),max(int(h*.04),int(y)-radius),min(w,int(x)+radius),min(h,int(y)+radius))
         return changed(target) <= .01 and changed((0,int(h*.06),w,h)) <= .02
 
 
@@ -146,7 +146,7 @@ def target_matches(before, after, center):
         with Image.open(io.BytesIO(before)) as a, Image.open(io.BytesIO(after)) as b:
             if a.size != b.size:return False
             w,h=a.size;x,y=center
-            if not (0<=x<w and h*.06<y<h):return False
+            if not (0<=x<w and h*.04<y<h):return False
             radius=max(24,int(min(w,h)*.06))
             box=(max(0,int(x)-radius),max(0,int(y)-radius),min(w,int(x)+radius),min(h,int(y)+radius))
             diff=ImageChops.difference(a.convert('RGB').crop(box),b.convert('RGB').crop(box))

@@ -17,6 +17,8 @@ import automation
 import language_tests
 import excel_ai
 import parsed_cases
+import cloud_library
+import cloud_memory
 import language_pipeline
 import case_workbook
 import case_runner
@@ -51,6 +53,12 @@ JOBS = {}
 LOCK = threading.Lock()
 CONTEXT = threading.local()
 BATCH_RUNNING = threading.Event()
+
+
+def library_busy():
+    with codebuddy_bridge.GEN_LOCK:
+        generating=any(t.get('status')=='running' for t in codebuddy_bridge.GENERATIONS.values())
+    return BATCH_RUNNING.is_set() or any(j['status'] in ('running','queued') for j in list(JOBS.values())) or codebuddy_bridge.BUSY.locked() or generating or language_pipeline.active()
 
 
 class PipelineAPI:
@@ -693,6 +701,8 @@ def run_job(jid, cfg):
         except Exception as e:
             if getattr(explorer,'login_timeout_diagnostic',None):job['login_diagnostic']=explorer.login_timeout_diagnostic
             raise automation.LoginBlocked('登录未完成，请检查登录控件或账号配置：'+automation.redact(e,secrets)) from e
+        if not auth_planned:
+            login_flow.install_session_recovery(explorer,login_cfg,control.sleep,lambda event:job.setdefault('login_recoveries',[]).append(event))
         explorer.allow_source_recovery=job.get('login',{}).get('status')=='confirmed'
         explorer.recovery_events=[]
         if job.get('login',{}).get('confirmation')=='login_api_success_callback':
@@ -852,11 +862,11 @@ def run_job(jid, cfg):
                 if case['id'] not in seen:results.append({'id':case['id'],'sheet':case['sheet'],'row':case['row'],'title':case['title'],'result':'fail','status':'已停止' if job.get('stop_requested') else '未执行','reason':'测试中断或登录/环境未就绪，未完成此用例','screenshots':[]})
             job['case_results']=results
             (folder/'case-results.json').write_text(json.dumps(results,ensure_ascii=False,indent=2))
-            if not cfg['case_book'].get('ai'):
-                try:
-                    case_workbook.annotate(cfg['case_book'],results,folder/'case-results.xlsx')
-                    job['case_workbook']='/reports/'+jid+'/case-results.xlsx'
-                except Exception as error:log('用例 Excel 写回失败：'+str(error))
+            try:
+                case_workbook.export_results(cfg['case_book'],results,folder/'case-results.xlsx')
+                job['case_workbook']='/reports/'+jid+'/case-results.xlsx'
+                log('用例结果 Excel 已生成：case-results.xlsx')
+            except Exception as error:log('用例 Excel 导出失败：'+str(error))
         if job.get('stop_requested'):
             job['status'] = 'stopped'
         if sid:
@@ -921,6 +931,7 @@ def stream_case_run(explorer, generation, cfg, log, capture, progress, stopped, 
 
 def run_batch(entries):
     try:
+        cloud_memory.sync(ROOT)
         _run_batch(entries)
     finally:
         try:
@@ -929,6 +940,7 @@ def run_batch(entries):
             finalize_batch([jid for jid,_ in entries])
         finally:
             BATCH_RUNNING.clear()
+            cloud_memory.notify()
 
 def _run_batch(entries):
     artifacts = {}
@@ -962,6 +974,23 @@ class Handler(BaseHTTPRequestHandler):
         body = json.dumps(value, ensure_ascii=False).encode()
         self.send_response(status); self.send_header('Cache-Control','no-store'); self.send_header('Content-Type', 'application/json; charset=utf-8'); self.end_headers(); self.wfile.write(body)
     def do_GET(self):
+        if self.path=='/cloud_library.js':
+            body=(ROOT/'cloud_library.js').read_bytes()
+            self.send_response(200);self.send_header('Content-Type','text/javascript; charset=utf-8');self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(body);return
+        if self.path=='/api/cloud-library':return self.send_json(cloud_library.status(ROOT))
+        if self.path=='/api/cloud-memory':
+            state=cloud_library.read(cloud_memory.folder(ROOT)/'state.json',{})
+            return self.send_json({k:v for k,v in state.items() if k not in ('known','client')})
+        if self.path=='/api/cloud-library/quick-scripts':
+            scripts=cloud_library.read(cloud_library.folder(ROOT)/'quick-scripts.json',{})
+            cfg=cloud_library.config(ROOT)
+            legacy_store=cfg.get('target_store') or cloud_library.infer_store(ROOT)
+            if legacy_store:
+                scripts=cloud_library.replace(scripts,cloud_library.PARAM,legacy_store)
+            return self.send_json(scripts)
+        if self.path=='/api/cloud-library/history':
+            try:return self.send_json(cloud_library.history(ROOT))
+            except ValueError as error:return self.send_json({'error':str(error)},400)
         if self.path=='/parsed_cases.js':
             body=(ROOT/'parsed_cases.js').read_bytes()
             self.send_response(200);self.send_header('Content-Type','text/javascript; charset=utf-8');self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(body);return
@@ -1032,15 +1061,26 @@ class Handler(BaseHTTPRequestHandler):
         target = ROOT / ('index.html' if file_path == '/' else file_path.lstrip('/'))
         target = target.resolve()
         if (target != ROOT / 'index.html' and ROOT / 'reports' not in target.parents) or not target.is_file(): return self.send_error(404)
-        self.send_response(200); self.send_header('Cache-Control', 'no-store'); self.send_header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' if target.suffix == '.xlsx' else 'image/png' if target.suffix == '.png' else 'application/json' if target.suffix == '.json' else 'text/plain; charset=utf-8' if target.suffix in ('.log', '.xml', '.md') else 'text/html; charset=utf-8'); self.end_headers(); self.wfile.write(target.read_bytes())
+        self.send_response(200); self.send_header('Cache-Control', 'no-store'); self.send_header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' if target.suffix == '.xlsx' else 'image/jpeg' if target.suffix.lower() in ('.jpg','.jpeg') else 'image/png' if target.suffix == '.png' else 'application/json' if target.suffix == '.json' else 'text/plain; charset=utf-8' if target.suffix in ('.log', '.xml', '.md') else 'text/html; charset=utf-8'); self.end_headers(); self.wfile.write(target.read_bytes())
     def do_POST(self):
         if self.headers.get('Origin') not in (None, 'http://127.0.0.1:'+str(self.server.server_port)): return self.send_json({'error': '来源不允许'}, 403)
-        if self.path not in ('/api/parsed-cases/update','/api/parsed-cases/delete','/api/parsed-cases/reanalyze','/api/module-scripts','/api/execution/preview','/api/run', '/api/batch','/api/steps/preview','/api/stop','/api/cases/preview','/api/ai/config','/api/ai/models/refresh','/api/ai/test','/api/ai/generate','/api/ai/generations','/api/ai/runtime','/api/login/credentials','/api/language-pipelines','/api/language-pipelines/stop'): return self.send_error(404)
+        if self.path not in ('/api/cloud-library/config','/api/cloud-library/sync','/api/cloud-library/publish','/api/cloud-library/rollback','/api/parsed-cases/update','/api/parsed-cases/delete','/api/parsed-cases/reanalyze','/api/module-scripts','/api/execution/preview','/api/run', '/api/batch','/api/steps/preview','/api/stop','/api/cases/preview','/api/ai/config','/api/ai/models/refresh','/api/ai/test','/api/ai/generate','/api/ai/generations','/api/ai/runtime','/api/login/credentials','/api/language-pipelines','/api/language-pipelines/stop'): return self.send_error(404)
         try:
             length = int(self.headers.get('Content-Length', 0))
             if length > 2000000: raise ValueError('请求过大')
             cfg = json.loads(self.rfile.read(length))
             if not isinstance(cfg,dict):raise ValueError('请求必须是对象')
+            if self.path.startswith('/api/cloud-library/'):
+                if self.path=='/api/cloud-library/config':
+                    result=cloud_library.save_config(ROOT,cfg);cloud_memory.notify()
+                    return self.send_json(result)
+                with LOCK:
+                    if library_busy():return self.send_json({'error':'测试或用例分析进行中，结束后再同步或发布用例'},409)
+                    if self.path=='/api/cloud-library/sync':result=cloud_library.pull(ROOT,resolve=cfg.get('resolve_conflicts') is True)
+                    elif self.path=='/api/cloud-library/publish':result=cloud_library.publish(ROOT,cfg.get('quick_scripts'),cfg.get('note',''))
+                    elif self.path=='/api/cloud-library/rollback':result=cloud_library.rollback(ROOT,cfg.get('version'))
+                    else:raise ValueError('云端操作不存在')
+                return self.send_json(result)
             if self.path.startswith('/api/parsed-cases/'):
                 store=parsed_cases.Store(ROOT/'.runtime/parsed-case-library')
                 try:
@@ -1268,5 +1308,7 @@ def restore_history():
 
 if __name__ == '__main__':
     restore_history()
+    cloud_library.auto_sync(ROOT,library_busy)
+    cloud_memory.start(ROOT)
     print('DeviceCheck 已启动：http://127.0.0.1:8765', flush=True)
     ThreadingHTTPServer(('127.0.0.1', 8765), Handler).serve_forever()

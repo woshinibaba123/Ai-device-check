@@ -2,6 +2,11 @@ import unittest
 import preset_flows
 import ai_fastpath
 class PresetTests(unittest.TestCase):
+    def test_survey_share_is_tested_while_draft_is_still_shareable(self):
+        flow=next(f for f in preset_flows.catalog() if f['id']=='entry-25')
+        share=next(i for i,s in enumerate(flow['steps']) if s.startswith('在待提交状态先打开'))
+        submit=next(i for i,s in enumerate(flow['steps']) if s.startswith('分别保存草稿及正式提交'))
+        self.assertLess(share,submit)
     def test_ids_and_source_evidence(self):
         flows=preset_flows.catalog();self.assertGreaterEqual(len(flows),8)
         self.assertEqual(len({f['id'] for f in flows}),len(flows))

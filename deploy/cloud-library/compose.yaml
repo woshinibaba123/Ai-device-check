@@ -1,0 +1,13 @@
+services:
+  library:
+    build: .
+    restart: unless-stopped
+    environment:
+      DEVICECHECK_LIBRARY_READ_TOKEN: ${DEVICECHECK_LIBRARY_READ_TOKEN:?请设置只读令牌}
+      DEVICECHECK_LIBRARY_WRITE_TOKEN: ${DEVICECHECK_LIBRARY_WRITE_TOKEN:?请设置发布令牌}
+    ports:
+      - "${DEVICECHECK_LIBRARY_BIND:-127.0.0.1}:${DEVICECHECK_LIBRARY_PORT:-48848}:8848"
+    volumes:
+      - library-data:/data
+volumes:
+  library-data:

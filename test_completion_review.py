@@ -52,6 +52,12 @@ class ScheduleIconTests(unittest.TestCase):
         decision = local_guide_step({'text':'点击进入机器人【排班任务】', 'controls':controls})
         self.assertEqual(decision['action'], 'blocked')
 
+    def test_explicit_new_task_prevents_icon_fallback(self):
+        from ai_operator import local_schedule_icon_step
+        page={'viewport_width':360,'controls':[{'id':'new','text':'新建任务'},{'id':'icon','text':'无文字图标 内嵌图片，位置301,-1'}]}
+        history=[{'action':'tap','label':'排班列表','result':'executed'}]
+        self.assertIsNone(local_schedule_icon_step('排班列表右上角',page,history))
+
     def test_header_icon_not_month_arrow(self):
         from ai_operator import local_schedule_icon_step
         page={'viewport_width':360,'controls':[{'id':'w0','text':'无文字图标 内嵌图片，位置301,-1'},{'id':'w3','text':'无文字图标 内嵌图片，位置223,57'}]}

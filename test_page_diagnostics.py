@@ -37,6 +37,29 @@ class MonitorTests(unittest.TestCase):
         self.job={'id':'test-job'}
         self.m=pd.Monitor(self.e,self.job,self.tmp.name,lambda:True,lambda m:None,clock=lambda:self.now)
         self.parser=patch.object(pd.automation,'parse_ui',side_effect=lambda _:self.e.nodes);self.parser.start();self.addCleanup(self.parser.stop)
+    def test_media_events_strip_private_payload_and_deduplicate(self):
+        event={'kind':'file_selection','route':'https://test/report.html#/repairForm','epoch_ms':100,
+               'files':[{'type':'video/mp4','size':123,'name':'PRIVATE','content':'PRIVATE'}]}
+        self.m.started_epoch_ms=0
+        self.m.event(event,'h5');self.m.event(event,'h5')
+        self.assertEqual(len(self.m.result['media_events']),1)
+        self.assertNotIn('PRIVATE',json.dumps(self.m.result['media_events']))
+
+    def test_media_observations_from_previous_run_are_not_current_proof(self):
+        self.m.event({'kind':'media_snapshot','route':'#/repairForm','epoch_ms':1,'files':[]},'h5')
+        self.assertNotIn('media_events',self.m.result)
+
+    def test_language_navigation_proof_is_deduplicated_and_respects_sensitive_state(self):
+        import io
+        from PIL import Image
+        png=io.BytesIO();Image.new('RGB',(100,200),'gray').save(png,format='PNG')
+        self.m.sensitive=True;self.m.capture_navigation_evidence(png.getvalue(),1)
+        self.assertEqual(self.job.get('screenshots',[]),[])
+        self.m.sensitive=False
+        self.m.capture_navigation_evidence(png.getvalue(),2);self.m.capture_navigation_evidence(png.getvalue(),3)
+        self.assertEqual(len(self.job['screenshots']),1);self.assertEqual(self.m.result['issues'],[])
+        self.assertTrue(list(Path(self.tmp.name).glob('language-*.jpg')))
+        self.assertEqual(self.job['screenshot_records'][0]['step'],2)
     def test_api_error_frame_requires_recent_matching_route(self):
         import io
         from PIL import Image
@@ -219,6 +242,7 @@ class MonitorTests(unittest.TestCase):
         self.now=1.2;self.m.observe('<root/>');self.assertIn('control_clipped',self.m.current_issues)
     def test_api_business_error_records_address_code_safe_parameters(self):
         event={'kind':'api','url':'https://api.test/api/test?token=secret','method':'POST','http_status':200,'code':610500,'elapsed_ms':42,'params':{'body':{'storeId':10,'password':'secret','description':'private'}}}
+        self.m.started_epoch_ms=0
         self.m.event(event,'h5');self.m.event(event,'h5')
         self.assertEqual(len(self.m.result['api_errors']),1)
         saved=self.m.result['api_errors'][0]

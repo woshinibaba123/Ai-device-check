@@ -10,6 +10,12 @@ def step(label, action='tap', route='/form', **kw):
 
 
 class ProgressTests(unittest.TestCase):
+    def test_scroll_oscillation_stops_but_long_list_does_not(self):
+        history=[{'action':'scroll','scene':s,'scroll_direction':d} for s,d in [('a','up'),('b','down')]*2]
+        self.assertEqual(progress.scroll_cycle_length(history,{'action':'scroll','_scene':'a','scroll_direction':'up'}),2)
+        history[2]['scene']='new-page'
+        self.assertEqual(progress.scroll_cycle_length(history,{'action':'scroll','_scene':'a','scroll_direction':'up'}),0)
+
     def test_failed_schedule_continues_independent_check_without_reopening(self):
         e=Device();e.prefer_webview=True
         form={'route':'/#/map/addScheduleTask','text':'任务名称','controls':[{'id':'name','text':'任务名称','editable':True}]}
@@ -47,6 +53,72 @@ class ProgressTests(unittest.TestCase):
         self.assertIsNone(op.local_independent_step(goal,{'controls':[{'id':'x','text':'清洁记录'}]},[],items))
         page['controls'].append({'id':'duplicate','text':'清洁记录'})
         self.assertEqual(op.local_independent_step(goal,page,[],items)['target'],'6')
+
+    def test_nested_action_retries_then_exits_to_independent_check(self):
+        e=Device();e.prefer_webview=True
+        form={'route':'/#/map/taskSetting','text':'新增接收人','controls':[{'id':'cancel','text':'取消'}]}
+        home={'route':'/','text':'首页','controls':[{'id':str(i),'text':label} for i,label in enumerate(('今日','昨日','七日','机器人名称','清洁记录','详情'))]}
+        current=[form];actions=[];requests=[]
+        def observe(*args):return current[0],{},'<hierarchy/>',current[0]['text']
+        def execute(device,decision,*args):
+            actions.append(decision)
+            if decision.get('target')=='cancel':current[0]=home
+        def ask(*args,**kwargs):
+            requests.append(1)
+            return {'action':{'action':'back'}}
+        validate=op.validate
+        with patch.object(op,'validate',side_effect=lambda cfg:dict(validate(cfg),seconds=30)),patch.object(op,'observe',side_effect=observe),patch.object(op,'execute',side_effect=execute),patch.object(op.cancellation.Control,'sleep'):
+            result=op.run(e,{'goal':'1. 任务报告设置。\n2. 清洁记录和详情。','share_page':True,'fast_mode':False},ask=ask,clock=lambda:31 if len(actions)>=2 else 0)
+        self.assertEqual(len(requests),2)
+        self.assertEqual([a['action'] for a in actions],['tap','tap'])
+        self.assertEqual(actions[0]['target'],'cancel')
+        self.assertEqual(actions[1]['target'],'4')
+        self.assertEqual(result['recoveries'][0]['action'],'retry_invalid_decision')
+        self.assertEqual(result['blocked_items'][0]['status'],'skipped')
+
+    def test_waiting_with_changing_dom_fingerprint_exits_and_continues(self):
+        e=Device();e.prefer_webview=True
+        page={'route':'/','text':'排班列表','controls':[{'id':'new','text':'新建任务'}]}
+        home={'route':'/','text':'首页','controls':[{'id':str(i),'text':label} for i,label in enumerate(('今日','昨日','七日','机器人名称','清洁记录'))]}
+        current=[page];actions=[];reads=[0]
+        def observe(*args):
+            reads[0]+=1
+            return current[0],{},'<hierarchy/>','dynamic-'+str(len(actions))
+        def execute(device,decision,*args):
+            actions.append(decision)
+            if decision['action']=='back':current[0]=home
+        validate=op.validate
+        with patch.object(op,'validate',side_effect=lambda cfg:dict(validate(cfg),seconds=30)),patch.object(op,'observe',side_effect=observe),patch.object(op,'execute',side_effect=execute),patch.object(op.cancellation.Control,'sleep'):
+            result=op.run(e,{'goal':'1. 查看排班列表。\n2. 查看清洁记录。','share_page':True,'fast_mode':False},
+                ask=lambda *a,**k:{'action':'wait'},clock=lambda:31 if len(actions)>=4 else 0)
+        self.assertEqual([a['action'] for a in actions],['wait','wait','back','tap'])
+        self.assertEqual(actions[-1]['target'],'4')
+        self.assertEqual(result['blocked_items'][0]['kind'],'stalled_check')
+        self.assertEqual(result['coverage'][0]['status'],'pending')
+
+    def test_stalled_form_is_skipped_once_per_page(self):
+        items=[]
+        page={'route':'/#/map/addScheduleTask','controls':[{'id':'cancel','text':'取消'}]}
+        goal='1. 新增排班。\n2. 查看清洁记录。'
+        recovery=op.skip_stalled_check(page,[],items,goal,'保存无结果，重复等待',10)
+        self.assertEqual(recovery['target'],'cancel')
+        self.assertEqual(items[0]['module'],'排班列表')
+        self.assertEqual(items[0]['status'],'skipped')
+        self.assertIsNone(op.skip_stalled_check(page,[],items,goal,'重复等待',11))
+        page={'route':'/cleanMode','controls':[]}
+        self.assertEqual(op.skip_stalled_check(page,[],items,goal,'入口无法操作',12)['action'],'back')
+
+    def test_skip_does_not_certify_or_click_blocked_home_entry(self):
+        goal='1. 查看清洁记录。\n2. 查看任务报告设置。'
+        labels=('今日','昨日','七日','机器人名称','清洁记录','任务报告设置')
+        page={'route':'/','controls':[{'id':str(i),'text':s} for i,s in enumerate(labels)]}
+        history=[step('清洁记录')]
+        items=[]
+        recovery=op.skip_stalled_check(page,history,items,goal,'首页重复等待',10)
+        self.assertEqual(recovery['target'],'5')
+        self.assertNotIn('observations',recovery)
+        page['controls'][5]['blocked']=True
+        self.assertIsNone(op.skip_stalled_check(page,history,[],goal,'首页重复等待',11))
 
     def test_long_loop_ignores_volatile_target_ids(self):
         block=[step(x) for x in ('区域','新建','列表','区域1','确认','返回')]

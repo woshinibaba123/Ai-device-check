@@ -137,6 +137,8 @@ def business_case(case,call_acceptance='full'):
 
 
 def generate(cfg,progress):
+    import cloud_memory
+    if CACHE == ROOT/'.runtime/excel-ai-plans':cloud_memory.sync(ROOT)
     import codebuddy_bridge as bridge
     options=cfg['excel'];book,selected=read_selected(options)
     entries={};templates=[];base=dict(cfg);base.pop('excel',None)

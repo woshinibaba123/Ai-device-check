@@ -15,6 +15,7 @@ class ContextRestoreError(RuntimeError):pass
 class Monitor:
     def __init__(self,explorer,job,folder,active,log,clock=time.monotonic):
         self.e=explorer;self.job=job;self.folder=Path(folder);self.active=active;self.log=log;self.clock=clock
+        self.started_epoch_ms=time.time()*1000
         self.busy=False;self.context='NATIVE_APP';self.pending=None;self.last=None;self.blank_since=None
         self.sensitive=False;self.recent_errors=[];self.action_starts=[];self.webview_creations={}
         self.last_collect=-100;self.seen=set();self.issue_keys=set();self.current_issues=[];self.rect=None;self.geometry_since={}
@@ -118,6 +119,23 @@ class Monitor:
         self.log('页面跳转白屏已截图：'+url+'（单帧观察，持续时间未确认）')
         self.persist()
 
+    def capture_navigation_evidence(self,png,step,evidence_type='language_navigation'):
+        """Preserve targeted navigation proofs without flagging defects."""
+        if not self.enabled() or self.sensitive:return
+        if evidence_type not in ('language_navigation','store_configuration','learning_playback'):return
+        import io,hashlib
+        from PIL import Image
+        name=('language-' if evidence_type=='language_navigation' else 'learning-' if evidence_type=='learning_playback' else 'store-config-')+hashlib.sha256(png).hexdigest()[:16]+'.jpg'
+        url='/reports/'+self.job['id']+'/'+name
+        if url in self.job.get('screenshots',[]):return
+        self.folder.mkdir(parents=True,exist_ok=True)
+        with Image.open(io.BytesIO(png)) as image:
+            image.convert('RGB').save(self.folder/name,'JPEG',quality=90)
+        self.job.setdefault('screenshots',[]).append(url)
+        self.job.setdefault('screenshot_records',[]).append({'url':url,'abnormal':False,'issues':[],
+            'evidence_type':evidence_type,'step':step})
+        self.persist()
+
     def capture_feedback_frame(self,png,evidence,kind='action_error_feedback',source='post_action_screenshot_ocr',severity='error'):
         if not self.enabled() or self.sensitive:return
         import io
@@ -214,6 +232,10 @@ class Monitor:
                 self.result['api_errors'].append(record)
                 if isinstance(event.get('epoch_ms'),(int,float)):self.recent_errors.append((event['epoch_ms'],record['route'],'api_error'))
                 self.log('接口异常：'+record['method']+' '+record['url']+' HTTP='+str(status)+' code='+str(code)+' 参数='+json.dumps(record['params'],ensure_ascii=False)+' 响应摘要='+json.dumps(record.get('response_summary',{}),ensure_ascii=False)+' 耗时='+str(record.get('elapsed_ms'))+'ms 页面='+record['route'])
+        elif kind in ('file_selection','media_snapshot','media_feedback'):
+            import media_evidence
+            record=media_evidence.clean(event)
+            if record and record['epoch_ms']>=self.started_epoch_ms:self.result.setdefault('media_events',[]).append(record)
         elif kind=='webview_created':
             self.webview_creations[(run,event.get('id'))]=dict(event)
         elif kind=='h5_ready':

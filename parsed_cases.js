@@ -76,7 +76,7 @@
   async function loadSuite(id){
     await flush();suite=await request('/'+encodeURIComponent(id));groups.value=id;selectedCase=suite.cases[0]?.id||null;
     chosen=new Set(suite.cases.map(c=>c.id));name.value=suite.name;controls.hidden=false;saveError=null;activate();renderList();renderEditor();
-    sourceInfo.textContent='来源 Excel：'+(suite.source_filename||'历史记录尚未关联原文件');
+    sourceInfo.textContent=suite.cloud_origin?'云端版本 '+suite.cloud_origin.version+' · 目标门店等运行参数在本机云端配置中填写':'来源 Excel：'+(suite.source_filename||'历史记录尚未关联原文件');
     await loadLogs(id);
     note('已加载 '+suite.cases.length+' 条 · 保存在本机，修改后自动保存');
   }
@@ -180,5 +180,11 @@
   const originalGenerate=$('generateExcelAI').onclick;
   $('generateExcelAI').onclick=async function(...args){window.selectedParsedSuite=null;await originalGenerate.apply(this,args);await loadList().catch(fail)};
   window.addEventListener('beforeunload',e=>{if(pending.size||writing||saveError){e.preventDefault();e.returnValue='修改尚未保存'}});
+  window.flushParsedCases=flush;
+  window.refreshParsedLibrary=async()=>{
+    await flush();const id=suite?.id,selected=new Set(chosen);const rows=await request('');readyOptions(rows);
+    if(id&&rows.some(r=>r.id===id)){await loadSuite(id);chosen=new Set([...selected].filter(i=>suite.cases.some(c=>c.id===i)));renderList();}
+    else {suite=null;window.selectedParsedSuite=null;controls.hidden=true;await loadList();}
+  };
   loadList().catch(fail);
 })();

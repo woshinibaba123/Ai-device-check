@@ -1,6 +1,6 @@
 (()=>{
- if(window.__devicecheckDiagnosticsV1?.version===3)return;
- const state={version:3,events:[],queue:[],started:performance.now(),lastMutation:performance.now(),routeStarted:performance.now(),route:'',ready:false,late:document.readyState==='complete'};
+ if(window.__devicecheckDiagnosticsV1?.version===4)return;
+ const state={version:4,events:[],queue:[],started:performance.now(),lastMutation:performance.now(),routeStarted:performance.now(),route:'',ready:false,late:document.readyState==='complete'};
  window.__devicecheckDiagnosticsV1=state;
  const sensitive=/password|passwd|token|secret|authorization|cookie|phone|mobile|email|account|user.?name|session|jwt|api.?key|credential|密码|账号|电话|姓名|地址/i;
  const keys=new Set(['_type','robotSn','storeId','robotId','sceneCode','targetPointId','page','pageNo','pageSize','limit','offset','type','status','language','lang','sort','order','category','issueType','problemType']);
@@ -11,6 +11,17 @@
  const flush=()=>{while(state.queue.length){const e=state.queue[0];try{if(window.DeviceCheckDiagnostics?.postMessage)window.DeviceCheckDiagnostics.postMessage(JSON.stringify(e));else if(window.flutter_inappwebview?.callHandler)window.flutter_inappwebview.callHandler('DeviceCheckDiagnostics',e).catch(()=>{});else break;state.queue.shift()}catch{break}}};
  const emit=e=>{e.epoch_ms=Date.now();e.route=route();state.events.push(e);state.queue.push(e);if(state.events.length>300)state.events.shift();if(state.queue.length>300)state.queue.shift();flush()};
  const visible=e=>{if(!e||e.closest('#__vconsole'))return false;const r=e.getBoundingClientRect(),s=getComputedStyle(e);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'&&Number(s.opacity)!==0};
+ const repair=()=>/\/repairForm$/.test(location.hash.split('?')[0])&&document.visibilityState==='visible';
+ const fileMeta=f=>({type:typeof f?.type==='string'?f.type.slice(0,80):'',size:Number.isSafeInteger(f?.size)&&f.size>=0?f.size:null});
+ document.addEventListener('change',e=>{if(repair()&&e.target?.matches?.('input[type=file]'))emit({kind:'file_selection',files:[...e.target.files].slice(0,10).map(fileMeta)})},true);
+ let lastFeedback='',lastMedia='';
+ const observeMedia=()=>{if(!repair())return;
+  const feedback=[...document.querySelectorAll('.van-toast,.van-notify,.el-message')].filter(visible).map(e=>text(e.innerText)).filter(Boolean).join(' | ');
+  if(feedback&&feedback!==lastFeedback)emit({kind:'media_feedback',message:feedback});lastFeedback=feedback;
+  const seen=new Set(),roots=[];const walk=v=>{if(!v||seen.has(v))return;seen.add(v);if(v.form&&Array.isArray(v.robotList)&&Array.isArray(v.fileList))roots.push(v);(v.$children||[]).forEach(walk)};
+  document.querySelectorAll('*').forEach(e=>walk(e.__vue__));
+  if(roots.length===1){const files=roots[0].fileList.slice(0,10).map(f=>({...fileMeta(f.file),status:['uploading','failed','done'].includes(f.status)?f.status:'other'}));const sig=JSON.stringify(files);if(sig!==lastMedia){emit({kind:'media_snapshot',files});lastMedia=sig}}
+ };
  const sample=()=>{
   const root=document.querySelector('main,.view-container,#app')||document.body;
   if(!root)return {content:false,loading:true,issues:[]};
@@ -28,8 +39,8 @@
   return {content,loading,secure:[...document.querySelectorAll('input[type=password]')].some(visible),issues:[...new Set(issues)],ready_state:document.readyState};
  };
  state.sample=sample;
- const tick=()=>{const r=route();if(r!==state.route){state.route=r;state.routeStarted=performance.now();state.ready=false;state.lastMutation=performance.now();state.issueTimes={};emit({kind:'route_start'})}const s=sample();if(!state.ready&&s.content&&!s.loading&&!s.secure&&document.readyState!=='loading'&&performance.now()-state.lastMutation>=300){state.ready=true;const n=performance.getEntriesByType('navigation')[0];emit({kind:'h5_ready',route_to_content_ms:Math.round(performance.now()-state.routeStarted),late_attach:state.late,readiness:'visible_content_stable_300ms',dom_content_loaded_ms:n?Math.round(n.domContentLoadedEventEnd):null,document_load_ms:n?Math.round(n.loadEventEnd):null})}if(!state.issueTimes)state.issueTimes={};for(const key of Object.keys(state.issueTimes))if(!s.issues.includes(key))delete state.issueTimes[key];for(const issue of s.issues){if(['horizontal_overflow','control_clipped','text_clipped'].includes(issue)){if(state.issueTimes[issue]===undefined)state.issueTimes[issue]=performance.now();if(performance.now()-state.issueTimes[issue]<1000)continue}if(!state.reported)state.reported=new Set();const k=r+issue;if(!state.reported.has(k)){state.reported.add(k);emit({kind:'ui_issue',issue})}}flush()};
- const attach=()=>{if(document.documentElement)new MutationObserver(()=>{state.lastMutation=performance.now()}).observe(document.documentElement,{subtree:true,childList:true,characterData:true})};if(document.documentElement)attach();else addEventListener('DOMContentLoaded',attach,{once:true});
+ const tick=()=>{observeMedia();const r=route();if(r!==state.route){state.route=r;state.routeStarted=performance.now();state.ready=false;state.lastMutation=performance.now();state.issueTimes={};emit({kind:'route_start'})}const s=sample();if(!state.ready&&s.content&&!s.loading&&!s.secure&&document.readyState!=='loading'&&performance.now()-state.lastMutation>=300){state.ready=true;const n=performance.getEntriesByType('navigation')[0];emit({kind:'h5_ready',route_to_content_ms:Math.round(performance.now()-state.routeStarted),late_attach:state.late,readiness:'visible_content_stable_300ms',dom_content_loaded_ms:n?Math.round(n.domContentLoadedEventEnd):null,document_load_ms:n?Math.round(n.loadEventEnd):null})}if(!state.issueTimes)state.issueTimes={};for(const key of Object.keys(state.issueTimes))if(!s.issues.includes(key))delete state.issueTimes[key];for(const issue of s.issues){if(['horizontal_overflow','control_clipped','text_clipped'].includes(issue)){if(state.issueTimes[issue]===undefined)state.issueTimes[issue]=performance.now();if(performance.now()-state.issueTimes[issue]<1000)continue}if(!state.reported)state.reported=new Set();const k=r+issue;if(!state.reported.has(k)){state.reported.add(k);emit({kind:'ui_issue',issue})}}flush()};
+ const attach=()=>{if(document.documentElement)new MutationObserver(()=>{state.lastMutation=performance.now();observeMedia()}).observe(document.documentElement,{subtree:true,childList:true,characterData:true})};if(document.documentElement)attach();else addEventListener('DOMContentLoaded',attach,{once:true});
  const record=(method,u,start,status,body,error,data)=>{
   let response=body;if(typeof response==='string'){try{response=response.length<=1000000?JSON.parse(response):null}catch{response=null}}
   const code=response&&typeof response==='object'&&['string','number'].includes(typeof response.code)?response.code:null;

@@ -304,6 +304,9 @@ def checked_plan(plan, require_assertion=True):
     for step in checked['requires']+checked['steps']:
         allowed={'action','by','value','text','seconds','api','enabled','count'}
         if step['action']=='scroll':allowed.add('times')
+        if step['action']=='web_save':allowed.add('click_mode')
+        if step['action']=='web_address_confirm':allowed.add('messages')
+        if step['action']=='web_drag':allowed.update(('dx','dy','pick_end'))
         extra=set(step)-allowed
         if extra:raise ValueError('执行步骤包含不支持的字段：'+','.join(sorted(extra)))
         if step['action']=='wait':

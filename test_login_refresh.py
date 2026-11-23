@@ -36,4 +36,90 @@ class TargetedAccountRetryTests(unittest.TestCase):
    login_flow.fill_account(e,'synthetic-account',{'by':'id','value':'account'})
   e.type.assert_called_once();self.assertEqual(state['value'],'synthetic-account')
   self.assertNotIn('synthetic-account',str(e.log.call_args_list))
+class SharedSessionGateTests(unittest.TestCase):
+ def test_login_at_start_recovers_before_returning_page(self):
+  e=Mock();e.app_package='';e.source=Mock(side_effect=[VERIFY,'<hierarchy><node text="门店"/></hierarchy>']);original=e.source;events=[]
+  with patch('login_flow.recover_saved_session',return_value={'status':'confirmed'}) as recover:
+   login_flow.install_session_recovery(e,{'account':'original'},Mock(),events.append)
+   self.assertIn('门店',e.source())
+  self.assertEqual(original.call_count,2);recover.assert_called_once()
+  self.assertEqual(events,[{'status':'confirmed','attempt':1}])
+ def test_business_form_is_not_treated_as_login(self):
+  e=Mock();e.app_package='';xml='<hierarchy><node class="android.widget.EditText"/><node text="保存"/></hierarchy>';e.source=Mock(return_value=xml)
+  with patch('login_flow.recover_saved_session') as recover:
+   login_flow.install_session_recovery(e,{},Mock())
+   self.assertEqual(e.source(),xml)
+  recover.assert_not_called()
+ def test_internal_login_reads_do_not_reenter_and_attempts_are_bounded(self):
+  e=Mock();e.app_package='';e.source=Mock(return_value=VERIFY)
+  calls=[]
+  def recover(*args):
+   calls.append(e.source());return {'status':'confirmed'}
+  with patch('login_flow.recover_saved_session',side_effect=recover):
+   login_flow.install_session_recovery(e,{},Mock())
+   for _ in range(2):e.recover_login()
+   with self.assertRaises(LoginBlocked):e.recover_login()
+  self.assertEqual(calls,[VERIFY,VERIFY])
+ def test_foreign_login_and_password_settings_are_not_login_surfaces(self):
+  self.assertFalse(login_flow.is_login_page([{'package':'other','label':'登录','editable':True}],'tested'))
+  self.assertFalse(login_flow.is_login_page([{'label':'重置密码','editable':True}]))
+
+class SavedSessionRecoveryTests(unittest.TestCase):
+ def test_installed_app_falls_back_to_builtin_ui_confirmation(self):
+  e=Mock();e.secrets=[];e.login_probe=None;e.login.return_value={'status':'confirmed'}
+  cfg={'account':'test','password':'password','flow':'keenon_china','verification':'observer'}
+  with patch('login_flow.wait_post_login'):
+   login_flow.recover_saved_session(e,cfg,Mock())
+  selected=e.login.call_args.args[0]
+  self.assertEqual(selected['verification'],'ui')
+  self.assertEqual(selected['success']['by'],'builtin_home')
+  self.assertEqual(cfg['verification'],'observer')
+ def test_available_observer_and_custom_ui_marker_are_preserved(self):
+  e=Mock();e.secrets=[];e.login.return_value={'status':'confirmed'}
+  cfg={'account':'test','password':'password','verification':'observer','success':{'value':'指定首页'}}
+  with patch('login_flow.wait_post_login'):
+   login_flow.recover_saved_session(e,cfg,Mock())
+  self.assertEqual(e.login.call_args.args[0]['verification'],'observer')
+  e.login_probe=None
+  with patch('login_flow.wait_post_login'):
+   login_flow.recover_saved_session(e,cfg,Mock())
+  self.assertEqual(e.login.call_args.args[0]['success'],cfg['success'])
+ def test_builtin_home_requires_complete_navigation_without_input(self):
+  from automation import parse_ui
+  e=Mock();e.app_package='';selector={'by':'builtin_home','value':'keenon_root_navigation'}
+  home='<hierarchy>'+''.join('<node text="'+t+'"/>' for t in ('首页','门店','消息','我的'))+'</hierarchy>'
+  e.source.return_value=home
+  self.assertIsNotNone(login_flow.ui_confirmation(e,selector))
+  e.source.return_value=home.replace('<node text="我的"/>','')
+  self.assertIsNone(login_flow.ui_confirmation(e,selector))
+  e.source.return_value=home.replace('</hierarchy>','<node class="android.widget.EditText"/></hierarchy>')
+  self.assertIsNone(login_flow.ui_confirmation(e,selector))
+
+ def test_reuses_config_and_preserves_verification(self):
+  e=Mock();e.secrets=[];e.login.return_value={'status':'confirmed','confirmation':'existing_session_ui'}
+  cfg={'enabled':False,'account':'test-account','password':'test-password','flow':'keenon_china','success':{'value':'首页'}}
+  with patch('login_flow.wait_post_login') as wait:
+   result=login_flow.recover_saved_session(e,cfg,Mock())
+  self.assertEqual(result['status'],'confirmed')
+  self.assertTrue(e.login.call_args.args[0]['enabled'])
+  self.assertFalse(cfg['enabled'])
+  self.assertEqual(e.login.call_args.args[0]['success'],cfg['success'])
+  self.assertIn('test-password',e.secrets)
+  self.assertNotIn('test-password',str(e.log.call_args_list))
+  wait.assert_called_once()
+ def test_reads_only_original_account_saved_password(self):
+  e=Mock();e.secrets=[];e.login.return_value={'status':'confirmed'}
+  with patch('login_credential_store.read',return_value='saved-password') as read,patch('login_flow.wait_post_login'):
+   login_flow.recover_saved_session(e,{'account':'original-account'},Mock())
+  read.assert_called_once_with('original-account')
+  self.assertEqual(e.login.call_args.args[0]['password'],'saved-password')
+ def test_missing_account_or_failed_login_does_not_resume(self):
+  e=Mock();e.secrets=[]
+  with self.assertRaises(LoginBlocked):login_flow.recover_saved_session(e,{},Mock())
+  e.login.assert_not_called()
+  e.login.return_value={'status':'not_requested'}
+  with patch('login_flow.wait_post_login') as wait:
+   with self.assertRaises(LoginBlocked):login_flow.recover_saved_session(e,{'account':'test','password':'password'},Mock())
+  wait.assert_not_called()
+
 if __name__=='__main__':unittest.main()

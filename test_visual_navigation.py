@@ -39,19 +39,23 @@ class LocateTapTests(unittest.TestCase):
 
     def test_source_timeout_enters_midscene_click(self):
         import ai_operator as op
+        import visual_flow
         e=Device()
-        with patch.object(op,'observe',side_effect=TimeoutError('timeout of 30000ms')), patch.object(op.visual_navigation,'tap',return_value={'center':[10,20]}) as tap, patch.object(op.cancellation.Control,'sleep'):
+        with patch.object(op,'observe',side_effect=TimeoutError('timeout of 30000ms')), patch.object(visual_flow,'step',side_effect=[{'action':'tap','label':'我的'},{'action':'blocked','reason':'测试导航结束'}]) as tap, patch.object(op.cancellation.Control,'sleep'):
             result=op.run(e,{'goal':'进入我的','share_page':True,'max_actions':1,'seconds':90},ask=lambda *a,**k:self.fail('must not use text planner'))
-        tap.assert_called_once()
-        self.assertEqual(result['steps'][0]['origin'],'midscene_locate')
+        self.assertEqual(tap.call_count,2)
+        self.assertEqual(result['steps'][0]['origin'],'visual_flow')
 
     def test_one_source_timeout_switches_remaining_navigation_to_visual(self):
         import ai_operator as op
+        import visual_flow
         e=Device()
-        with patch.object(op,'observe',side_effect=TimeoutError('timeout of 30000ms')) as observe, patch.object(op.visual_navigation,'tap',return_value={'center':[10,20]}) as tap, patch.object(op.cancellation.Control,'sleep'):
+        labels=['我的','通用设置','语言设置','日语']
+        with patch.object(op,'observe',side_effect=TimeoutError('timeout of 30000ms')) as observe, patch.object(visual_flow,'step',side_effect=[{'action':'tap','label':label} for label in labels]+[{'action':'blocked','reason':'测试导航结束'}]) as tap, patch.object(op.cancellation.Control,'sleep'):
             result=op.run(e,{'goal':'进入我的-通用设置，语言设置为日语','share_page':True,'max_actions':4,'seconds':90})
         self.assertEqual(observe.call_count,1)
-        self.assertEqual([call.args[1] for call in tap.call_args_list],['我的','通用设置','语言设置','日语'])
+        self.assertEqual(tap.call_count,5)
+        self.assertEqual([step['label'] for step in result['steps']],labels)
         self.assertEqual(len(result['steps']),4)
 
 class FrameMatchTests(unittest.TestCase):

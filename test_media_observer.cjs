@@ -1,0 +1,10 @@
+const fs=require('fs'),vm=require('vm'),assert=require('assert');
+let change,mutation;let toast='',files=[];const root={form:{},robotList:[],fileList:files};
+const doc={visibilityState:'visible',readyState:'complete',documentElement:{scrollWidth:360},body:{innerText:'repair form contents',querySelectorAll:()=>[]},addEventListener:(name,fn)=>{if(name==='change')change=fn},querySelector:()=>null,querySelectorAll:s=>s==='*'?[{__vue__:root}]:s.includes('.van-toast')&&toast?[{innerText:toast,getBoundingClientRect:()=>({width:100,height:20}),closest:()=>null}]:[]};
+class XHR{}XHR.prototype.open=function(){};XHR.prototype.send=function(){};
+const c={window:{},document:doc,location:{href:'https://test/report.html#/repairForm',hash:'#/repairForm'},URL,URLSearchParams,FormData,XMLHttpRequest:XHR,performance:{now:()=>1000,getEntriesByType:()=>[]},Date,getComputedStyle:()=>({opacity:'1'}),innerWidth:360,innerHeight:772,MutationObserver:class{constructor(fn){mutation=fn}observe(){}},setInterval:()=>{},addEventListener:()=>{}};
+vm.runInNewContext(fs.readFileSync('h5_diagnostics.js','utf8'),c);
+change({target:{matches:()=>true,files:[{name:'PRIVATE',content:'PRIVATE',type:'video/mp4',size:209714176}]}});
+root.fileList=[{file:{type:'video/mp4',size:209714176},status:'uploading'}];toast='视频不能超过200M';mutation();root.fileList[0].status='done';mutation();
+const events=c.window.__devicecheckDiagnosticsV1.events;
+assert(events.some(e=>e.kind==='file_selection'&&e.files[0].size===209714176));assert(events.some(e=>e.kind==='media_feedback'&&e.message===toast));assert(events.some(e=>e.kind==='media_snapshot'&&e.files[0]?.status==='uploading'));assert(!JSON.stringify(events).includes('PRIVATE'));console.log('media observer runtime assertions passed');

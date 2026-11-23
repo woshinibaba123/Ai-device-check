@@ -3,6 +3,24 @@ from unittest.mock import Mock
 import automation, hybrid_webview, case_runner
 
 class HybridTests(unittest.TestCase):
+    def test_snapshot_excludes_hidden_dialog_text(self):
+        import json,shutil,subprocess
+        if not shutil.which('node'):self.skipTest('Node required')
+        web=hybrid_webview.WebView(self.explorer())
+        web.collect_diagnostics=Mock();web.js=Mock(return_value={})
+        web.snapshot()
+        script=web.js.call_args.args[0]
+        part=script[script.index('const visibleText=[];'):script.index('const cssPath=')]
+        fixture="""
+const nodes=[{textContent:'新建任务',parentElement:{shown:true}},{textContent:'您尚未保存，确认退出?',parentElement:{shown:false}}];
+nodes.forEach(n=>n.parentElement.closest=()=>null);
+let i=0;const fixtureWalker={nextNode(){this.currentNode=nodes[i++];return !!this.currentNode;}};
+const document={body:{},createTreeWalker:()=>fixtureWalker};const NodeFilter={SHOW_TEXT:4};const visible=p=>p.shown;
+SCRIPT
+process.stdout.write(JSON.stringify(visibleText));
+""".replace('SCRIPT',part)
+        self.assertEqual(json.loads(subprocess.check_output(['node','-e',fixture],text=True)),['新建任务'])
+
     def test_calendar_back_closes_only_unique_visible_close_button(self):
         import json, shutil, subprocess
         if not shutil.which('node'):self.skipTest('Node required for DOM script test')
@@ -56,6 +74,58 @@ process.stdout.write(JSON.stringify({result,clicked}));
                 {'w0':('web',{'tag':'input','text':'任务名称','selector':'input'})},data)
         self.assertEqual(data['name'],'任务名称')
         self.assertIn('任务名称',e.secrets)
+
+    def test_manual_address_validation_is_not_a_store_save(self):
+        e=self.explorer()
+        e.call.return_value={'count':1,'element':{automation.ELEMENT:'x'},'label':'提交并校验','address_validation':True}
+        hybrid_webview.WebView(e).perform({'action':'web_tap','by':'css','value':'.lp-manual button[type=submit]'})
+        self.assertEqual(e.call.call_args.args[1],'/session/test/element/x/click')
+        e.call.return_value={'count':1,'element':{automation.ELEMENT:'x'},'label':'提交并校验','address_validation':False}
+        with self.assertRaises(RuntimeError):
+            hybrid_webview.WebView(e).perform({'action':'web_tap','by':'css','value':'.other-submit'})
+
+    def test_map_drag_sends_one_touch_gesture_and_rejects_invalid_offsets(self):
+        e=self.explorer();web=hybrid_webview.WebView(e)
+        web.js=Mock(side_effect=[{'count':1,'element':{automation.ELEMENT:'map'}}, {'x':0,'y':0,'width':360,'height':368,'vw':360,'vh':600}])
+        result=web.perform({'action':'web_drag','by':'css','value':'.lp-map-area','dx':.2,'dy':.1})
+        self.assertEqual(result['start'],[180,184]);self.assertEqual(result['end'],[252,221])
+        self.assertEqual(e.call.call_count,1)
+        self.assertEqual(e.call.call_args.args[1],'/session/test/actions')
+        for dx,dy in [(0,0),(.5,0),(float('nan'),0),(True,.1)]:
+            with self.assertRaises(ValueError):case_runner.validate_plan({'steps':[{'action':'web_drag','by':'css','value':'.lp-map-area','dx':dx,'dy':dy},{'action':'web_assert','value':'保存地址'}]})
+        case_runner.validate_plan({'steps':[{'action':'web_drag','by':'css','value':'.lp-map-area','dx':.2,'dy':.1},{'action':'web_assert','value':'保存地址'}]})
+
+    def test_saved_plan_accepts_map_and_verified_save_options(self):
+        import codebuddy_bridge
+        plan={'steps':[{'action':'web_drag','by':'css','value':'.lp-map-area','dx':.2,'dy':.1,'pick_end':True},
+                       {'action':'web_save','by':'text','value':'保存地址','click_mode':'dom_checked','api':{'method':'PUT','path':'/api/merchant/mobile/store/terminal/address'}}]}
+        self.assertEqual(codebuddy_bridge.checked_plan(plan)['steps'],plan['steps'])
+        plan['steps'][0]['pick_end']='true'
+        with self.assertRaises(ValueError):codebuddy_bridge.checked_plan(plan)
+
+    def test_async_target_discovery_waits_without_replaying_click(self):
+        from unittest.mock import patch
+        e=self.explorer();e.stopped.return_value=False
+        web=hybrid_webview.WebView(e)
+        web.js=Mock(side_effect=[{'count':0},{'count':1,'element':{automation.ELEMENT:'ready'},'label':'选择地址'}])
+        with patch('time.sleep'):
+            result=web.perform({'action':'web_tap','by':'css','value':'.async-target'})
+        self.assertTrue(result['matched']);self.assertEqual(web.js.call_count,2)
+        self.assertEqual(e.call.call_count,1)
+        self.assertEqual(e.call.call_args.args[1],'/session/test/element/ready/click')
+
+    def test_address_confirmation_is_optional_scoped_and_never_blind(self):
+        e=self.explorer();web=hybrid_webview.WebView(e)
+        step={'action':'web_address_confirm','value':'.van-dialog__confirm','messages':['距离无法核验']}
+        web.js=Mock(return_value={'route':'#/storeAddressManage/edit','dialog':'','form':True})
+        self.assertFalse(web.perform(step)['confirmed_once']);e.call.assert_not_called()
+        web.js=Mock(return_value={'route':'#/storeAddressManage/edit','dialog':'确认删除？'})
+        with self.assertRaises(AssertionError):web.perform(step)
+        e.call.assert_not_called()
+        web.js=Mock(side_effect=[{'route':'#/storeAddressManage/edit','dialog':'距离无法核验 取消 确认'}, {'count':1,'element':{automation.ELEMENT:'confirm'},'label':'确认'}])
+        self.assertTrue(web.perform(step)['confirmed_once']);self.assertEqual(e.call.call_count,1)
+        web.js=Mock(return_value={'route':'#/other','dialog':'距离无法核验'})
+        with self.assertRaises(RuntimeError):web.perform(step)
 
     def explorer(self):
         e=Mock();e.base='/session/test';e.app_package='com.example.app';return e

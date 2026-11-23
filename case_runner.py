@@ -54,7 +54,7 @@ def validate_plan(plan, require_assertion=True):
         if isinstance(step,dict) and step.get('action')=='assert_enabled' and type(step.get('enabled')) is not bool:raise ValueError('enabled断言需要布尔值')
         if isinstance(step,dict) and step.get('action')=='assert_count' and (type(step.get('count')) is not int or not 0<=step['count']<=1000):raise ValueError('count断言需要0～1000整数')
         if not isinstance(step,dict) or step.get('action') not in ALLOWED:raise ValueError('未知用例操作')
-        if step['action'] in ('tap','input','clear','input_local','input_secret','save','dispatch','assert','assert_absent','assert_enabled','assert_count','assert_selected','assert_route','assert_input','web_tap','web_assert','web_input','web_assert_input','web_save','workflow_case','record','web_observe'):
+        if step['action'] in ('tap','input','clear','input_local','input_secret','save','dispatch','assert','assert_absent','assert_enabled','assert_count','assert_selected','assert_route','assert_input','web_tap','web_assert','web_input','web_assert_input','web_save','workflow_case','record','web_observe','web_drag','web_address_confirm'):
             if not isinstance(step.get('value'),str) or not 0<len(step['value'])<=512:raise ValueError('操作需指定 value')
         if step['action'] in ('input','assert_input','web_input','web_assert_input') and (not isinstance(step.get('text'),str) or len(step['text'])>1024):raise ValueError('输入内容无效')
         if step['action'] in ('input_local','input_secret'):
@@ -72,6 +72,13 @@ def validate_plan(plan, require_assertion=True):
         if step.get('by')=='target' and step['action'] not in ('tap','input','assert','assert_selected','assert_input','clear','input_local','input_secret'):raise ValueError('逻辑目标当前仅支持原生点击、输入和正向断言')
         if step.get('by')=='field' and (start_state=='home' or step.get('value') not in ('search','account','password') or step['action'] not in ('input','clear','input_local','input_secret','assert_input')):raise ValueError('运行时输入框角色仅限登录测试的search/account/password')
         if step.get('by',default_by) not in allowed_by:raise ValueError('控件定位方式不受支持')
+        if step['action']=='web_address_confirm':
+            messages=step.get('messages')
+            if not isinstance(messages,list) or not 1<=len(messages)<=4 or any(not isinstance(m,str) or not 1<=len(m)<=2000 for m in messages):raise ValueError('地址确认步骤需绑定预期弹窗文案')
+        if step['action']=='web_drag':
+            if 'pick_end' in step and type(step['pick_end']) is not bool:raise ValueError('地图落点点击选项需为布尔值')
+            dx,dy=step.get('dx',0),step.get('dy',0)
+            if any(type(v) not in (int,float) or not __import__('math').isfinite(v) or abs(v)>.4 for v in (dx,dy)) or (dx==0 and dy==0):raise ValueError('地图拖动偏移无效')
         if step['action']=='web_save' and step.get('click_mode','webdriver') not in ('webdriver','dom_checked'):raise ValueError('未知 H5 保存点击方式')
         if step['action'] in ('save','web_save','dispatch'):
             api=step.get('api',{})
@@ -152,6 +159,8 @@ def preview(book,options,index=None):
     return {'selected':len(rows),'ready':sum(r['ready'] for r in rows),'pending':sum(not r['ready'] for r in rows),'cases':rows,'excluded':[{'id':c['id'],'title':c['title'],'reason':c['scope_reason']} for c in book['cases'] if not c['mobile']]}
 
 class CaseBlocked(RuntimeError):pass
+
+class CaseEnvironmentBlocked(CaseBlocked):pass
 
 def api_note(event):
     """用例异常时若能对应到接口，标注 method/path/状态码/业务码，便于定位服务端问题。"""
@@ -244,15 +253,22 @@ def _run(explorer,book,options,log,capture,progress,stopped,sleep):
         text=case['title']+' '+case['precondition']+' '+json.dumps(case['plan'],ensure_ascii=False)
         return bool(re.search(r'拒绝|不允许|禁止|不开启|关闭权限|deny|don.t allow',text,re.I))
     denial={'explicit':False};auth={'active':False}
-    def stable_source():
+    def stable_source(allow_web_dialog=False):
         source=explorer.settled_source();popup_taps={}
         for _ in range(4):
             nodes=automation.parse_ui(source)
             if not auth['active'] and any(n['secure'] for n in nodes):raise CaseBlocked('遇到登录/密码页面，未采集截图')
             reader=getattr(explorer,'route_reader',None)
             if not auth['active'] and reader and re.match(r'^/(?:login|staffLogin)(?:/|$)',reader.read() or ''):raise CaseBlocked('已回到登录页面，当前业务用例未完成')
+            # Android permission dialogs own the foreground window; handle them
+            # before checking app ownership, otherwise recovery backs out of H5.
+            permission,permission_reason=popup_handler.permission_target(nodes,denial['explicit'])
+            if permission and permission.get('package') in popup_handler.PERMISSION_PACKAGES:
+                log(permission_reason)
+                explorer.tap(permission)
+                source=explorer.settled_source();continue
             package=getattr(explorer,'app_package','')
-            if package and not any(n['package']==package for n in nodes):raise CaseBlocked('当前页面不属于被测 App 或自动化连接已中断')
+            if package and not any(n['package']==package for n in nodes):raise CaseEnvironmentBlocked('当前页面不属于被测 App 或自动化连接已中断')
             if not any(n['label'] or n['id'] for n in nodes):raise CaseBlocked('页面为空或尚未加载，不能据此判定预期结果成立')
             bundle=getattr(explorer,'app_bundle','')
             if bundle and explorer.call('POST',explorer.base+'/execute/sync',{'script':'mobile: activeAppInfo','args':[]}).get('bundleId')!=bundle:raise CaseBlocked('当前页面不属于被测 App')
@@ -267,10 +283,10 @@ def _run(explorer,book,options,log,capture,progress,stopped,sleep):
                     explorer.back(nodes)
                 else:
                     popup_taps[key]=popup_taps.get(key,0)+1
-                    if reason.startswith('系统权限'):log(reason)
+                    log('处理遮挡控件：'+reason+' · '+target['label'][:60])
                     explorer.tap(target)
                 source=explorer.settled_source();continue
-            if popup_handler.modal_present(nodes):raise CaseBlocked('弹窗无明确关闭按钮，当前用例未完成')
+            if popup_handler.modal_present(nodes) and not (allow_web_dialog and any('WebView' in n['kind'] for n in nodes) and not popup_handler.debug_panel_open(nodes)):raise CaseBlocked('弹窗无明确关闭按钮，当前用例未完成')
             return source,nodes
         raise CaseBlocked('弹窗多次关闭后仍存在')
     def reset():
@@ -309,6 +325,7 @@ def _run(explorer,book,options,log,capture,progress,stopped,sleep):
             log('执行用例 '+case['id']+'：'+case['title'][:100])
             denial['explicit']=permission_denial_intent(case)
             if getattr(explorer,'http_probe',None):explorer.http_probe.last_event=None
+            environment_failure=False
             try:
                 auth['active']=case['plan'].get('start_state','home')!='home'
                 plan_steps=case['plan']['requires']+case['plan']['steps']
@@ -329,7 +346,7 @@ def _run(explorer,book,options,log,capture,progress,stopped,sleep):
                     if stopped():raise CaseBlocked('用户停止')
                     if time.monotonic()>=budget_deadline:raise CaseBlocked('达到用例批次时间上限')
                     try:
-                        action=step['action'];source,nodes=stable_source()
+                        action=step['action'];source,nodes=stable_source(allow_web_dialog=action in hybrid_webview.WEB_ACTIONS)
                         if observing and action=='record':
                             messages=[automation.redact(n['label'],explorer.secrets)[:160] for n in nodes if n.get('label') and not n.get('secure') and not n.get('editable') and re.search(r'未找到|暂无|没有|不能为空|错误|失败|成功|不正确|无效|invalid|no results|empty',n['label'],re.I)]
                             result['steps'].append({'number':number,'action':'record','status':'observed','note':automation.redact(step.get('value',''),explorer.secrets),'messages':list(dict.fromkeys(messages))[:12]})
@@ -348,7 +365,7 @@ def _run(explorer,book,options,log,capture,progress,stopped,sleep):
                             except hybrid_webview.DOMTargetMissing:
                                 if observing:result['steps'].append({'number':number,'action':action,'status':'observed','target':step['value'],'present':False})
                                 raise
-                            source,nodes=stable_source()
+                            source,nodes=stable_source(allow_web_dialog=True)
                             proof=capture('case-'+str(case['row'])+'-'+str(len(results))+'-step-'+str(number),source)
                             if not proof and options.get('evidence_policy','screenshots')=='screenshots':raise CaseBlocked('H5 步骤截图未保存')
                             if proof:result['screenshots'].append(proof)
@@ -458,11 +475,12 @@ def _run(explorer,book,options,log,capture,progress,stopped,sleep):
                 if event:reason+=api_note(event)
                 result.update(status='执行受阻' if case.get('partial_reason') else '前置条件不满足' if is_precondition else '断言失败',reason=('部分计划执行未完成：' if case.get('partial_reason') else '')+reason)
             except Exception as error:
+                environment_failure=isinstance(error,CaseEnvironmentBlocked)
                 reason=automation.redact(error,explorer.secrets)[:500]
                 probe=getattr(explorer,'http_probe',None);event=getattr(probe,'last_event',None) if probe else None
                 if event:reason+=api_note(event)
                 result.update(status='已停止' if stopped() else '执行受阻',reason=reason[:600])
-            if observing and result['result']=='fail' and not stopped():result.update(result='review',status='已记录，继续下一用例',reason=result['reason'] or '当前条目未完成，已保留实际结果')
+            if observing and result['result']=='fail' and not stopped() and not environment_failure:result.update(result='review',status='已记录，继续下一用例',reason=result['reason'] or '当前条目未完成，已保留实际结果')
             probe=getattr(explorer,'http_probe',None)
             if probe and getattr(probe,'last_event',None):result['last_observed_api']=probe.last_event
             if result['result']=='fail' and not stopped() and not auth['active']:

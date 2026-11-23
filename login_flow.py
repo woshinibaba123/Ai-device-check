@@ -2,6 +2,70 @@
 import re
 import time
 
+class LoginRecoveryRequired(RuntimeError):
+    """A login surface was observed; business actions must pause."""
+
+
+def is_login_page(nodes, package=''):
+    """Require a login-specific control plus an editable field in the tested app."""
+    scoped=[n for n in nodes if not package or not n.get('package') or n.get('package')==package]
+    labels={normalized(n.get('label','')) for n in scoped}
+    editable=any(n.get('editable') for n in scoped)
+    login_markers=PASSWORD|{'登录','登入','login','sign in','验证码登录','login by verify','密码登录'}
+    return editable and bool(labels & {normalized(label) for label in login_markers})
+
+
+def install_session_recovery(explorer, config, sleep, on_recovery=None):
+    """Shared native observation gate used by every business runner."""
+    from automation import parse_ui, LoginBlocked
+    source=explorer.source
+    state={'active':False,'attempts':0}
+    def recover():
+        if state['active']:raise LoginBlocked('登录恢复正在执行，禁止重复进入')
+        if state['attempts']>=2:raise LoginBlocked('本次任务登录恢复已达两次，登录状态持续失效')
+        state['attempts']+=1;state['active']=True
+        explorer.log('检测到未登录，使用原测试账号的内置登录流程恢复。')
+        try:
+            result=recover_saved_session(explorer,config,sleep)
+            if on_recovery:on_recovery({'status':'confirmed','attempt':state['attempts']})
+            return result
+        finally:state['active']=False
+    def guarded_source():
+        xml=source()
+        if state['active'] or not is_login_page(parse_ui(xml),getattr(explorer,'app_package','')):return xml
+        recover()
+        fresh=source()
+        if is_login_page(parse_ui(fresh),getattr(explorer,'app_package','')):
+            raise LoginBlocked('内置登录结束后仍处于登录页，未继续业务操作')
+        return fresh
+    explorer.source=guarded_source
+    explorer.recover_login=recover
+
+
+def recover_saved_session(explorer, config, sleep):
+    import login_credential_store
+    from automation import LoginBlocked
+    login=dict(config)
+    if not login.get('account'):raise LoginBlocked('恢复登录缺少原测试账号配置')
+    if not login.get('password'):
+        login['password']=login_credential_store.read(login['account'])
+    if not login.get('password'):raise LoginBlocked('原测试账号未保存密码，无法恢复登录')
+    login['enabled']=True
+    if getattr(explorer,'login_probe',None) is None:
+        login['verification']='ui'
+        if not login.get('success',{}).get('value','').strip() and login.get('flow')=='keenon_china':
+            login['success']={'by':'builtin_home','value':'keenon_root_navigation'}
+        explorer.log('当前应用无登录接口观察器，恢复登录改用登录后页面状态核验。')
+    explorer.secrets=list(explorer.secrets)+[login['account'],login['password']]
+    explorer.native_context()
+    explorer.prefer_webview=False
+    explorer._active_webview_context=None
+    result=explorer.login(login)
+    if result.get('status')!='confirmed':raise LoginBlocked('内置流程未确认登录恢复，未继续业务操作')
+    wait_post_login(explorer,sleep)
+    return {'status':'confirmed','confirmation':result.get('confirmation','builtin_login')}
+
+
 AGREE={'同意并继续','继续并同意','agree and continue','agree & continue'}
 PASSWORD={'账号密码登录','帐号密码登录','password login','log in with password','account password login','login by pwd'}
 NEXT={'下一步','next'}
@@ -37,6 +101,15 @@ def ui_confirmation(explorer,selector):
     if any(n['editable'] and n['secure'] for n in nodes):return None
     if sum(n['editable'] for n in nodes)>=2 and (matching(nodes,PASSWORD) or matching(nodes,PASSWORD_MODE_SWITCH)):return None
     by=selector.get('by','accessibility id');value=selector.get('value','').strip()
+    if by=='builtin_home':
+        if any(n['editable'] for n in nodes):return None
+        package=getattr(explorer,'app_package','')
+        scoped=[n for n in nodes if not package or n.get('package')==package]
+        labels={normalized(n['label']) for n in scoped}
+        for group in ({'首页','门店','消息','我的'},{'home','stores','messages','my'}):
+            if group.issubset(labels):return ('builtin_home',tuple(sorted(group)))
+        return None
+
     if by in ('accessibility id','label'):found=matching(nodes,{normalized(value)})
     elif by=='id':found=[n for n in nodes if n['id']==value or value.startswith('flutter.') and n['id'].endswith('/'+value)]
     elif by=='xpath':found=[n for n in nodes if n['path']==value]

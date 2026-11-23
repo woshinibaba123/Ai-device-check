@@ -164,3 +164,43 @@ def annotate(book,results,destination):
             raw=raw[:cols.start()]+newcols+raw[cols.end():] if cols else raw.replace('<sheetData>',newcols+'<sheetData>',1)
             changes[sheet['xml']]=raw.encode('utf-8')
         for item in source.infolist():output.writestr(item,changes.get(item.filename,source.read(item.filename)))
+
+
+def export_results(book, results, destination):
+    """Original workbooks retain their layout; parsed/AI suites get a result workbook."""
+    if zipfile.is_zipfile(io.BytesIO(book.get('content', b''))):
+        return annotate(book, results, destination)
+    by_id={r['id']:r for r in results}
+    headers=['用例ID','标题','等级','前置条件','操作步骤','预期结果','测试数据','判定','执行状态','原因','已执行步骤','证据']
+    labels={'pass':'通过','fail':'失败','skip':'跳过','review':'待复核'}
+    counts=Counter(r.get('result') for r in results)
+    rows=[['自动化测试结果'],['通过',counts['pass'],'失败',counts['fail'],'待复核',counts['review'],'跳过',counts['skip']],
+          ['待复核不代表通过'],headers]
+    for c in book['cases']:
+        r=by_id.get(c['id'],{})
+        rows.append([c['id'],c['title'],c.get('priority',''),c.get('precondition',''),c.get('steps',c.get('description','')),
+                     c.get('expected',''),c.get('test_data',''),labels.get(r.get('result'),'未执行'),r.get('status','未执行'),
+                     r.get('reason',c.get('ai_pending','尚未执行')),len(r.get('steps',[])),'; '.join(r.get('screenshots',[]))])
+    def cell(value,addr,style):
+        if type(value) in (int,float):return f'<c r="{addr}" s="{style}"><v>{value}</v></c>'
+        clean=re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]','',str(value))[:32767]
+        return f'<c r="{addr}" s="{style}" t="inlineStr"><is><t xml:space="preserve">{escape(clean)}</t></is></c>'
+    xml_rows=[]
+    widths=[24,48,8,45,60,65,35,12,24,65,14,35]
+    for nr,row in enumerate(rows,1):
+        style=2 if nr==4 else 3 if nr==1 else 1
+        height=26 if nr<=4 else min(360,max(50,max((max(len(line) for line in str(v).split('\n'))/max(6,widths[i]/2)+str(v).count('\n'))*15 for i,v in enumerate(row))))
+        xml_rows.append(f'<row r="{nr}" ht="{height:.0f}" customHeight="1">'+''.join(cell(v,column(i)+str(nr),style) for i,v in enumerate(row,1))+'</row>')
+    columns=''.join(f'<col min="{i}" max="{i}" width="{w}" customWidth="1"/>' for i,w in enumerate(widths,1))
+    sheet=f'''<worksheet xmlns="{NS['m']}"><dimension ref="A1:L{len(rows)}"/><sheetViews><sheetView workbookViewId="0" showGridLines="0"><pane xSplit="2" ySplit="4" topLeftCell="C5" activePane="bottomRight" state="frozen"/></sheetView></sheetViews><cols>{columns}</cols><sheetData>{''.join(xml_rows)}</sheetData><autoFilter ref="A4:L{len(rows)}"/></worksheet>'''
+    styles=f'''<styleSheet xmlns="{NS['m']}"><fonts count="3"><font><sz val="11"/><name val="Arial"/></font><font><b/><color rgb="FFFFFFFF"/><sz val="11"/><name val="Arial"/></font><font><b/><sz val="15"/><name val="Arial"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF263B50"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="4"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>'''
+    parts={
+      '[Content_Types].xml':'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>',
+      '_rels/.rels':'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="'+REL+'/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+      'xl/workbook.xml':f'<workbook xmlns="{NS["m"]}" xmlns:r="{REL}"><sheets><sheet name="用例执行结果" sheetId="1" r:id="rId1"/></sheets></workbook>',
+      'xl/_rels/workbook.xml.rels':'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="'+REL+'/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="'+REL+'/styles" Target="styles.xml"/></Relationships>',
+      'xl/styles.xml':styles,'xl/worksheets/sheet1.xml':sheet}
+    destination=Path(destination);temp=destination.with_suffix('.tmp')
+    with zipfile.ZipFile(temp,'w',zipfile.ZIP_DEFLATED) as z:
+        for name,xml in parts.items():z.writestr(name,'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'+xml)
+    temp.replace(destination)

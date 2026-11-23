@@ -183,19 +183,27 @@ class Knowledge:
                 db.execute('INSERT OR REPLACE INTO transitions(key,scope,goal,context,before,action,label,after,enabled,run,updated) VALUES (?,?,?,?,?,?,?,?,0,?,?)', (key, self.scope, self.goal, context_key(steps), page_key(before), action, label, page_key(after), self.run_id, now))
             if is_safe_navigation and not (existing and existing[3] and tuple(existing[:3])!=candidate):
                 db.execute('UPDATE transitions SET enabled=1,successes=successes+1 WHERE key=?',(key,))
+        self.notify_shared()
         return True
 
     def invalidate(self, key):
         with self.connect() as db:
             row=db.execute('SELECT context,before FROM transitions WHERE key=? AND scope=?',(key,self.scope)).fetchone()
             if row:db.execute('UPDATE transitions SET enabled=0,failures=failures+1,run=NULL,updated=? WHERE scope=? AND goal IN ('+','.join('?' for _ in self.goals)+') AND context=? AND before=?',[time.time(),self.scope]+self.goals+list(row))
+        self.notify_shared()
+
+    def notify_shared(self):
+        if self.path == host_runtime.root()/'.runtime/action-knowledge/navigation.sqlite3':
+            import cloud_memory
+            cloud_memory.notify()
 
     def promote(self, page, steps, quotes):
         if not isinstance(quotes, list) or not quotes or any(not isinstance(q, str) or not 1 <= len(q) <= 300 or q not in page['text'] or '[已隐藏]' in q or '[hidden]' in q for q in quotes):
             return False
         with self.connect() as db:
-            db.execute('UPDATE transitions SET enabled=1,successes=successes+1 WHERE run=?', (self.run_id,))
+            db.execute('UPDATE transitions SET enabled=1,successes=successes+1,updated=? WHERE run=?', (time.time(),self.run_id))
             db.execute('INSERT OR REPLACE INTO completions(key,quotes,updated) VALUES (?,?,?)', (self.key(page, steps), json.dumps(quotes, ensure_ascii=False), time.time()))
+        self.notify_shared()
         return True
 
     def completion(self, page, steps):

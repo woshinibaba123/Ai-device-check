@@ -191,13 +191,16 @@ class Store:
         suite=self.get(identifier)
         if revision is not None:self.check(suite,revision)
         if case_ids is not None and (not isinstance(case_ids,list) or not case_ids or set(case_ids)-{c['id'] for c in suite['cases']}):raise ValueError('请选择库中存在的用例')
+        import cloud_library
+        suite,binding_error=cloud_library.bind_suite(suite,self.directory.parent.parent)
         cases=[]
         for n,row in enumerate(suite['cases'],1):
             if case_ids is not None and row['id'] not in case_ids:continue
-            plan=row.get('plan') if not row.get('needs_reanalysis') else None
+            missing_binding=binding_error if any(marker in json.dumps(row,ensure_ascii=False) for marker in (cloud_library.PARAM,cloud_library.ROBOT_PARAM)) else ''
+            plan=row.get('plan') if not row.get('needs_reanalysis') and not missing_binding else None
             cases.append({**{k:row.get(k,'') for k in FIELDS},'id':row['id'],'sheet':'已解析用例','row':n,'module':'已解析用例',
                 'group':'手机 App','mobile':True,'scope_reason':'从已解析用例库加载','plan_text':json.dumps(plan,ensure_ascii=False) if plan else '',
-                'ai_pending':'' if plan else row.get('partial_reason') or '需要重新 AI 分析或绑定运行步骤',
+                'ai_pending':'' if plan else missing_binding or row.get('partial_reason') or '需要重新 AI 分析或绑定运行步骤',
                 'ai_incomplete':row.get('partial_reason','') if plan else ''})
         return {'path':'已解析用例：'+suite['name'],'content':json.dumps(suite,ensure_ascii=False).encode(),
                 'cases':cases,'sheets':[],'ai':True,'parsed_suite_id':identifier,'parsed_suite_revision':suite['revision']}

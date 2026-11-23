@@ -19,9 +19,13 @@ def data_directory():
 def prepare():
     root=data_directory();root.mkdir(parents=True,exist_ok=True)
     resources=Path(getattr(sys,'_MEIPASS',Path(__file__).resolve().parent))
-    for name in ('index.html','parsed_cases.js','catalog.json','model_credit_reference.json'):
+    for name in ('index.html','parsed_cases.js','cloud_library.js','cloud-defaults.json','catalog.json','model_credit_reference.json'):
         source=resources/name
         if source.resolve()!=(root/name).resolve():shutil.copy2(source,root/name)
+    if (resources/'presets').is_dir():
+        (root/'presets').mkdir(exist_ok=True)
+        for source in (resources/'presets').glob('*.json'):
+            if not (root/'presets'/source.name).exists():shutil.copy2(source,root/'presets'/source.name)
     os.environ['DEVICECHECK_DATA_DIR']=str(root)
     os.environ['DEVICECHECK_DESKTOP']='1'
     os.environ.setdefault('DEVICECHECK_APPIUM_PORT','14723')
@@ -53,6 +57,8 @@ def main():
         webview.create_window('巡测 · 无法启动',html='<h2>桌面端已经运行，或本机端口被占用</h2><p>请检查已打开的巡测窗口后重试。</p>',width=640,height=300)
         webview.start();return
     app.restore_history()
+    app.cloud_library.auto_sync(root,app.library_busy)
+    app.cloud_memory.start(root)
     worker=threading.Thread(target=server.serve_forever,daemon=True);worker.start()
     # Missing SDKs do not prevent opening the configuration and diagnostics UI.
     if (root/'.runtime/node_modules/appium/build/lib/main.js').is_file():

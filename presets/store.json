@@ -28,7 +28,7 @@
     },
     {
       "id": "clean-robot",
-      "name": "清洁机器人 · 地图与清洁记录",
+      "name": "清洁机器人 · 清洁相关测试",
       "parameters": [
         {
           "key": "store",

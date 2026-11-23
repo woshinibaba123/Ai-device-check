@@ -1,0 +1,101 @@
+{
+  "zh": {
+    "nearby": "附近门店",
+    "footer": [
+      "首页",
+      "门店",
+      "消息",
+      "我的"
+    ]
+  },
+  "en": {
+    "nearby": "Nearby Stores",
+    "footer": [
+      "Home",
+      "Store",
+      "Message",
+      "Mine"
+    ]
+  },
+  "ja": {
+    "nearby": "近隣店舗",
+    "footer": [
+      "ホーム",
+      "店舗",
+      "ニュース",
+      "設定"
+    ]
+  },
+  "ko": {
+    "nearby": "인근 매장",
+    "footer": [
+      "홈",
+      "매장",
+      "뉴스",
+      "내 것"
+    ]
+  },
+  "fr": {
+    "nearby": "Magasins à proximité",
+    "footer": [
+      "page d'accueil",
+      "magasin",
+      "Actualités",
+      "le mien"
+    ]
+  },
+  "es": {
+    "nearby": "Tiendas cercanas",
+    "footer": [
+      "Inicio",
+      "Tienda",
+      "Mensajes",
+      "Mi cuenta"
+    ]
+  },
+  "de": {
+    "nearby": "Geschäfte in der Nähe",
+    "footer": [
+      "Startseite",
+      "Geschäft",
+      "Nachricht",
+      "Meine Seite"
+    ]
+  },
+  "vi": {
+    "nearby": "Cửa hàng gần đó",
+    "footer": [
+      "Trang chủ",
+      "Cửa hàng",
+      "Tin nhắn",
+      "Của tôi"
+    ]
+  },
+  "it": {
+    "nearby": "Negozi nelle vicinanze",
+    "footer": [
+      "Home",
+      "Negozi",
+      "Messaggio",
+      "Il mio profilo"
+    ]
+  },
+  "zht": {
+    "nearby": "附近門店",
+    "footer": [
+      "首頁",
+      "門店",
+      "消息",
+      "我的"
+    ]
+  },
+  "pt": {
+    "nearby": "Lojas próximas",
+    "footer": [
+      "Início",
+      "Loja",
+      "Mensagens",
+      "A minha conta"
+    ]
+  }
+}

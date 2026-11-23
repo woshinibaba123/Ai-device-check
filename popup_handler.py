@@ -44,10 +44,15 @@ def close_target(nodes):
     privacy=privacy_update_target(nodes)
     if privacy:return privacy,'该 App 隐私更新确认'
     candidates=[]
+    webview=any('WebView' in n.get('kind','') for n in nodes)
+    native_dialog=any('dialog' in n.get('kind','').lower() or 'alert' in n.get('kind','').lower() for n in nodes)
     for n in nodes:
         if not n['clickable'] or n['editable']:continue
         label=re.sub(r'\s+',' ',n['label']).strip().casefold()
         resource=n['id'].rsplit('/',1)[-1].casefold()
+        # Flutter/WebView modal barriers and business Cancel controls are not
+        # disposable popups. Closing them abandons the address editor.
+        if webview and label in {'dismiss','cancel','取消'} or label=='dismiss' and not native_dialog:continue
         if resource in CLOSE_IDS:candidates.append((0,n,'关闭控件标识'))
         elif label in CLOSE_LABELS:candidates.append((1,n,'关闭或跳过文字'))
     return min(candidates,key=lambda item:item[0])[1:] if candidates else (None,'')
@@ -75,8 +80,15 @@ def permission_target(nodes,deny=False):
     wanted=DENY_LABELS if deny else ALLOW_LABELS
     def rank(n):
         label=re.sub(r'\s+',' ',n.get('label','')).strip().casefold()
-        return wanted.index(label) if label in wanted else len(wanted)
-    candidates=sorted((n for n in nodes if n.get('clickable') and rank(n)<len(wanted)),key=rank)
+        if label in wanted:return wanted.index(label)
+        # OEM translations vary. Exact permission-controller IDs identify the
+        # system action without treating a business button named Allow as consent.
+        resource=n.get('id','').rsplit('/',1)[-1]
+        ids=('permission_deny_button','permission_deny_and_dont_ask_again_button') if deny else ('permission_allow_foreground_only_button','permission_allow_one_time_button','permission_allow_button')
+        if n.get('package') in PERMISSION_PACKAGES and resource in ids:return len(wanted)+ids.index(resource)
+        return len(wanted)+len(ids)
+
+    candidates=sorted((n for n in nodes if n.get('clickable') and rank(n)<len(wanted)+(2 if deny else 3)),key=rank)
     if not candidates:return None,''
     node=candidates[0]
     return node,('系统权限弹窗默认'+('拒绝' if deny else '允许')+'：'+node['label'])

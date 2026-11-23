@@ -1,6 +1,7 @@
 import host_runtime
 """Scoped WebView operations through the app's Appium session."""
 import re
+import time
 import os
 import shutil
 import subprocess
@@ -15,7 +16,7 @@ class H5InputMismatch(AssertionError):
 class H5BackUnavailable(RuntimeError):
     pass
 
-WEB_ACTIONS={'web_tap','web_assert','web_input','web_assert_input','web_back','web_save','web_observe'}
+WEB_ACTIONS={'web_tap','web_assert','web_input','web_assert_input','web_back','web_save','web_observe','web_drag','web_address_confirm'}
 
 
 def driver_path(root,device=None):
@@ -176,10 +177,17 @@ class WebView:
 if([...document.querySelectorAll('input[type=password]')].some(visible))throw Error('secure form');
 const clean=(s,limit=160)=>String(s||'').replace(/\\b\\d{7,}\\b/g,'[hidden]').replace(/[^\\s]+@[^\\s]+/g,'[hidden]').slice(0,limit);
 const targetsList=targets();
+const visibleText=[];
+const walker=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);
+while(walker.nextNode()){
+ const n=walker.currentNode,p=n.parentElement;
+ if(p&&!p.closest('script,style,noscript,#__vconsole')&&visible(p)&&String(n.textContent||'').trim())visibleText.push(n.textContent.trim());
+}
+
 const cssPath=e=>{const parts=[];while(e&&e.nodeType===1){const tag=e.tagName.toLowerCase();const peers=e.parentElement?[...e.parentElement.children].filter(c=>c.tagName===e.tagName):[e];parts.unshift(tag+':nth-of-type('+(peers.indexOf(e)+1)+')');e=e.parentElement;}return parts.join(' > ');};
 const iconLabel=e=>{if(e.matches('.van-nav-bar__left,.van-icon-arrow-left')||e.closest('.van-nav-bar__left')||e.querySelector('.van-icon-arrow-left'))return '';const img=e.matches('img,svg,i')?e:e.querySelector('img,svg,i');if(!img)return '';const r=e.getBoundingClientRect();return '无文字图标 '+(img.getAttribute('alt')||img.getAttribute('title')||((img.getAttribute('src')||'').startsWith('data:')?'内嵌图片':(img.getAttribute('src')||'').split('?')[0].split('/').pop())||String(img.className?.baseVal||img.className||img.tagName))+'，位置'+Math.round(r.left)+','+Math.round(r.top);};
 const controls=targetsList.filter(e=>!targetsList.some(c=>c!==e&&e.contains(c)&&text(c)===text(e))).slice(0,100).map(e=>({filled:['INPUT','TEXTAREA'].includes(e.tagName)?!!String(e.value||'').trim():undefined,selected:e.getAttribute('aria-selected')==='true'||e.classList.contains('van-picker-column__item--selected')||e.classList.contains('van-picker-column__item--active'),field:clean((e.closest('.van-field,.van-cell')?.querySelector('.van-field__label,.van-cell__title')?.innerText||'').trim(),80),tag:e.tagName.toLowerCase(),text:clean(e.innerText||e.getAttribute('aria-label')||e.getAttribute('placeholder')||e.getAttribute('title')||e.getAttribute('alt')||iconLabel(e)),selector:cssPath(e.closest('button,[role=button],a')||e),id:e.id||'',type:e.getAttribute('type')||''}));
-return {viewport_width:innerWidth,viewport_height:innerHeight,title:clean(document.title),path:location.pathname+location.hash.split('?')[0],visual_regions:[...document.querySelectorAll('canvas')].filter(visible).map(e=>({kind:'canvas',label:clean(e.getAttribute('aria-label')||e.title||'地图或自绘画布')})),text:clean([...document.body.children].filter(e=>e.id!=='__vconsole'&&!e.matches('script,style,noscript')).map(e=>e.innerText||'').join('\\n'),4000),controls};''',read_only=True)
+return {viewport_width:innerWidth,viewport_height:innerHeight,title:clean(document.title),path:location.pathname+location.hash.split('?')[0],visual_regions:[...document.querySelectorAll('canvas')].filter(visible).map(e=>({kind:'canvas',label:clean(e.getAttribute('aria-label')||e.title||'地图或自绘画布')})),dialog_visible:!!activeDialog,text:clean(visibleText.join('\\n'),4000),controls};''',read_only=True)
     @__import__('runtime_metrics').timed('h5_operation')
     def perform(self,step):
         self.collect_diagnostics()
@@ -223,14 +231,37 @@ groups[0].e.click();return 'header';""")
             if isinstance(result,dict) and result.get('blocked'):
                 raise H5BackUnavailable('H5 返回未执行：可交互候选数='+str(result.get('count'))+'，候选='+__import__('json').dumps(result.get('candidates',[]),ensure_ascii=False))
             return {'action':action,'strategy':result}
-        info=self.js(DEBUG_OVERLAY_SETUP+DOM_TARGETS+'''const [by,value,clickable,firstMatch]=arguments;
+        if action=='web_address_confirm':
+            messages=step.get('messages')
+            if not isinstance(messages,list) or not messages:raise ValueError('地址确认缺少预期弹窗文案')
+            deadline=time.monotonic()+20
+            while True:
+                state=self.js(DOM_TARGETS+"""return {route:location.hash.split('?')[0],dialog:activeDialog?text(activeDialog):'',form:[...document.querySelectorAll('.store-address-edit__address-choice')].some(visible)};""",read_only=True)
+                if state.get('route')!='#/storeAddressManage/edit':raise RuntimeError('不在地址编辑页，未点击确认')
+                if state.get('dialog'):
+                    if not any(message in state['dialog'] for message in messages):raise AssertionError('出现非预期地址确认弹窗，未点击')
+                    proof=self.perform({'action':'web_tap','by':'css','value':'.van-dialog__confirm'})
+                    return {'action':action,'dialog':state['dialog'],'confirmed_once':True,'click':proof}
+                if state.get('form'):return {'action':action,'dialog_present':False,'confirmed_once':False}
+                if self.e.stopped() or time.monotonic()>=deadline:raise RuntimeError('地址校验未完成，未重复确认')
+                time.sleep(.3)
+        target_script=DEBUG_OVERLAY_SETUP+DOM_TARGETS+'''const [by,value,clickable,firstMatch]=arguments;
 let found=[];
 if(by==='css')found=[...document.querySelectorAll(value)];
 else if(by==='xpath'){const r=document.evaluate(value,document,null,XPathResult.ORDERED_NODE_SNAPSHOT_TYPE,null);for(let i=0;i<r.snapshotLength;i++)found.push(r.snapshotItem(i));}
 else found=(clickable?targets():[...document.querySelectorAll('body *')]).filter(e=>text(e)===value.trim().replace(/\\s+/g,' '));
 found=found.filter(visible);found=found.filter(e=>!found.some(c=>c!==e&&e.contains(c)));
-if(!found.length||found.length!==1&&!firstMatch)return {count:found.length};const e=found[0];return {count:found.length,element:e,debug_switch_hidden:hiddenDebugSwitches>0,secure:e.type==='password',label:text(e),editable:['INPUT','TEXTAREA'].includes(e.tagName),maxlength:e.maxLength,value:['INPUT','TEXTAREA'].includes(e.tagName)?e.value:null};''',[step.get('by','text'),step['value'],action in ('web_tap','web_input','web_save'),getattr(self.e,'excel_observation_mode',False) is True])
+if(!found.length||found.length!==1&&!firstMatch)return {count:found.length};const e=found[0];return {count:found.length,element:e,debug_switch_hidden:hiddenDebugSwitches>0,secure:e.type==='password',label:text(e),address_validation:location.hash.split('?')[0]==='#/storeAddressManage/edit'&&e.matches('.lp-manual button[type=submit].lp-primary')&&text(e)==='提交并校验',editable:['INPUT','TEXTAREA'].includes(e.tagName),maxlength:e.maxLength,value:['INPUT','TEXTAREA'].includes(e.tagName)?e.value:null};'''
+        target_args=[step.get('by','text'),step['value'],action in ('web_tap','web_input','web_save'),getattr(self.e,'excel_observation_mode',False) is True]
+        info=self.js(target_script,target_args,read_only=True)
         observing=getattr(self.e,'excel_observation_mode',False) is True
+        # Async geocoding/search may keep the same native screen signature.
+        # Poll only discovery; never repeat a click, input or save.
+        if info.get('count')==0 and (action in ('web_tap','web_input','web_save','web_drag') or not observing and action in ('web_assert','web_assert_input')):
+            deadline=time.monotonic()+15
+            while info.get('count')==0 and not self.e.stopped() and time.monotonic()<deadline:
+                time.sleep(.3)
+                info=self.js(target_script,target_args,read_only=True)
         if info.get('secure'):raise RuntimeError('H5 密码字段由专用登录流程处理')
         if observing and action in ('web_assert','web_assert_input'):
             return {'action':action,'selector':step['value'],'present':bool(info.get('count')),'match_count':info.get('count',0),'actual_text':info.get('label',''),'actual_value':info.get('value'),'expected_text':step.get('text'),'selection_policy':'first_match'}
@@ -242,8 +273,28 @@ if(!found.length||found.length!==1&&!firstMatch)return {count:found.length};cons
             label=(info.get('label','')+' '+step['value']).casefold()
             import ai_operator
             authorized_save = action == 'web_tap' and ai_operator.save_allowed(self.e, info.get('label', '')) and (step.get('by')=='css' or ai_operator.save_allowed(self.e, step['value']))
-            if not authorized_save and any(word.casefold() in label for word in (automation.DEFAULT_SKIP+',save,保存,儲存,确认提交,confirm submission').split(',') if word):
+            authorized_preview = action=='web_tap' and ai_operator.password_preview_entry(self.e,info.get('label',''))
+            # Geocoding the manual address prepares a selection; it does not save the store.
+            address_validation = action=='web_tap' and info.get('address_validation') is True
+            if not authorized_save and not authorized_preview and not address_validation and any(word.casefold() in label for word in (automation.DEFAULT_SKIP+',save,保存,儲存,确认提交,confirm submission').split(',') if word):
                 raise RuntimeError('该 H5 操作需专用提交或设备控制流程，未执行')
+        if action=='web_drag':
+            # Touch coordinates belong to the WebView CSS viewport, not the native screen.
+            dx,dy=step.get('dx',0),step.get('dy',0)
+            if any(type(v) not in (int,float) or not __import__('math').isfinite(v) or abs(v)>.4 for v in (dx,dy)) or (dx==0 and dy==0):
+                raise ValueError('地图拖动偏移需为 -0.4～0.4 的比例且不能同时为0')
+            rect=self.js("const r=arguments[0].getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height,vw:innerWidth,vh:innerHeight};",[element],read_only=True)
+            x=round(rect['x']+rect['width']*.5);y=round(rect['y']+rect['height']*.5)
+            end_x=round(x+rect['width']*dx);end_y=round(y+rect['height']*dy)
+            if rect['width']<40 or rect['height']<40 or not all(0<=a<rect[b] for a,b in ((x,'vw'),(end_x,'vw'),(y,'vh'),(end_y,'vh'))):
+                raise RuntimeError('地图拖动区域不可见，未发送手势')
+            pick=[{'type':'pause','duration':500},{'type':'pointerDown','button':0},{'type':'pointerUp','button':0}] if step.get('pick_end') is True else []
+            self.e.call('POST',self.e.base+'/actions',{'actions':[{'type':'pointer','id':'map-finger','parameters':{'pointerType':'touch'},'actions':[
+                {'type':'pointerMove','duration':0,'x':x,'y':y,'origin':'viewport'},
+                {'type':'pointerDown','button':0},{'type':'pause','duration':600},
+                {'type':'pointerMove','duration':900,'x':end_x,'y':end_y,'origin':'viewport'},
+                {'type':'pointerUp','button':0}]+pick}]})
+            return {'action':action,'selector':step['value'],'start':[x,y],'end':[end_x,end_y],'sent_once':True,'picked_end':bool(pick)}
         if action=='web_save':
             import web_save
             return __import__('save_outcomes').nonblocking(web_save.perform)(self,step,eid)

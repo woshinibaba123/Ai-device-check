@@ -1,0 +1,79 @@
+{
+  "zh": [
+    "通用设置",
+    "关于",
+    "联系客服",
+    "部署运营",
+    "退出账号"
+  ],
+  "en": [
+    "Common setting",
+    "About",
+    "Contact customer service",
+    "Deployment Operations",
+    "Exit account"
+  ],
+  "ja": [
+    "共通設定",
+    "システム設定",
+    "カスタマーサービスに連絡する",
+    "デプロイ運用",
+    "ログアウト"
+  ],
+  "ko": [
+    "일반 설정",
+    "소개",
+    "고객센터에 문의하기",
+    "배포 운영",
+    "계정 종료"
+  ],
+  "fr": [
+    "Réglages généraux",
+    "à propos de",
+    "Contacter le service clientèle",
+    "Opérations de déploiement",
+    "Quitter le compte"
+  ],
+  "es": [
+    "Configuración general",
+    "Acerca de",
+    "Contactar con atención al cliente",
+    "Operaciones de despliegue",
+    "Cerrar sesión"
+  ],
+  "de": [
+    "Allgemeine Einstellungen",
+    "Über",
+    "Kundendienst kontaktieren",
+    "Bereitstellungsbetrieb",
+    "Abmelden"
+  ],
+  "vi": [
+    "Cài đặt chung",
+    "Giới thiệu",
+    "Liên hệ bộ phận chăm sóc khách hàng",
+    "Hoạt động triển khai",
+    "Đăng xuất khỏi tài khoản"
+  ],
+  "it": [
+    "Impostazioni generali",
+    "Informazioni",
+    "Contatta l'assistenza",
+    "Operazioni di distribuzione",
+    "Esci dall'account"
+  ],
+  "zht": [
+    "通用設置",
+    "關於",
+    "聯繫客服",
+    "部署運營",
+    "退出帳號"
+  ],
+  "pt": [
+    "Definições gerais",
+    "Acerca de",
+    "Contactar o apoio ao cliente",
+    "Implantação e operação",
+    "Terminar sessão"
+  ]
+}

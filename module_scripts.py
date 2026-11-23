@@ -70,26 +70,50 @@ def save(root, document, run_id=None, confirmed=False):
     return load(root, identifier)
 
 
-def load(root, identifier):
+def shared_document(record):
+    if not isinstance(record, dict) or set(record) != {'id', 'name', 'steps'}:
+        raise ValueError('共享标准脚本字段无效')
+    document = validate(record)
+    raw = json.dumps(document, ensure_ascii=False, sort_keys=True)
+    if record['id'] != hashlib.sha256(raw.encode()).hexdigest()[:24]:
+        raise ValueError('共享标准脚本编号与内容不符')
+    return dict(document, id=record['id'], status='manually_confirmed')
+
+
+def shared_catalog(root):
+    import cloud_library
+    cached = cloud_library.read(cloud_library.folder(root)/'module-scripts.json', {})
+    if cached.get('url') != cloud_library.config(root).get('url'):
+        return {}
+    return {record['id']: shared_document(record) for record in cached.get('records', [])}
+
+
+def load(root, identifier, *, local_only=False):
     if not isinstance(identifier, str) or not re.fullmatch('[a-f0-9]{24}', identifier):
         raise ValueError('无效模块标识')
     try:
         stored = json.loads((Path(root) / '.runtime/module-scripts' / (identifier + '.json')).read_text(encoding='utf-8'))
         document = validate(stored)
     except FileNotFoundError:
+        if not local_only:
+            shared = shared_catalog(root).get(identifier)
+            if shared is not None:return shared
         raise ValueError('模块不存在') from None
     if not isinstance(stored.get('confirmation'), dict) or not stored['confirmation'].get('run_id'):
         raise ValueError('旧模块尚未手动确认，请重新试运行后存入')
     return dict(document, id=identifier, status='manually_confirmed', confirmation=stored['confirmation'])
 
 
-def listing(root):
+def listing(root, *, local_only=False):
     folder = Path(root) / '.runtime/module-scripts'
     documents = []
     for path in sorted(folder.glob('*.json')):
-        try:documents.append(load(root, path.stem))
+        try:documents.append(load(root, path.stem, local_only=True))
         except (ValueError, OSError):continue
-    return documents
+    if local_only:return documents
+    combined = shared_catalog(root)
+    combined.update((document['id'], document) for document in documents)
+    return list(combined.values())
 
 
 def prepare(root, cfg):

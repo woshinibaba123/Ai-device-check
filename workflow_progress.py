@@ -33,6 +33,20 @@ def save_label(label):
     return bool(re.fullmatch(r'保存|提交|完成|保存并提交|save|submit|done|finish', str(label).strip(), re.I))
 
 
+def scroll_cycle_length(history,candidate):
+    if candidate.get('action')!='scroll' or not candidate.get('_scene'):return 0
+    steps=[]
+    for s in reversed(history):
+        if s.get('action')!='scroll' or not s.get('scene') or not s.get('scroll_direction'):break
+        steps.insert(0,s)
+        if len(steps)>=16:break
+    identity=lambda s:(s.get('scene',s.get('_scene')),s.get('scroll_direction'),s.get('label',''))
+    for size in range(2,min(8,len(steps)//2)+1):
+        if (list(map(identity,steps[-2*size:-size]))==list(map(identity,steps[-size:]))
+                and identity(candidate)==identity(steps[-size])):return size
+    return 0
+
+
 def pending_save(history, route):
     """A submit remains unresolved while still on its form; never replay it."""
     for s in reversed(history):

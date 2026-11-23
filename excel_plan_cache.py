@@ -30,6 +30,9 @@ def scope(config, *, legacy=False):
     digest = hashlib.sha256()
     settings = {k: config.get(k, '') for k in ('source', 'h5_source', 'include_source', 'model', 'region', 'target_language', 'call_acceptance','execution_mode','adapter_id','reference_flow','excel_observation_mode')}
     settings['excel_observation_mode']=config.get('excel_observation_mode',True) is not False
+    # Absolute workstation paths must not prevent reuse of identical source content.
+    if not legacy:
+        for key in ('source','h5_source'):settings[key]=bool(settings[key])
     if not settings.get('reference_flow'):settings.pop('reference_flow',None)
     if config.get('adapter_id'):
         import app_adapter
@@ -129,6 +132,8 @@ def save(folder, scope_key, case_key, entry):
         root.mkdir(parents=True, exist_ok=True)
         temporary.write_text(json.dumps({'version': VERSION, 'scope': scope_key, 'case': case_key, 'entry': entry}, ensure_ascii=False))
         temporary.replace(path)
+        import cloud_memory
+        cloud_memory.notify()
     except OSError:
         # Cache write failures must not discard a valid generated plan.
         try:temporary.unlink(missing_ok=True)

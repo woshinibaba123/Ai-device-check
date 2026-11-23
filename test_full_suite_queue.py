@@ -8,6 +8,28 @@ spec=importlib.util.spec_from_file_location('full_suite',Path(__file__).parent/'
 suite=importlib.util.module_from_spec(spec);spec.loader.exec_module(suite)
 
 class SuiteQueueTests(unittest.TestCase):
+    def test_resuming_unfinished_branch_requires_a_fresh_final_return(self):
+        previous={'coverage':[{'id':'step_1','requirement':'提交本次表单','status':'observed','evidence':'已成功提交'},
+                              {'id':'step_2','requirement':'另一个独立检查','status':'pending'},
+                              {'id':'step_3','requirement':'恢复中文简体并返回首页','status':'observed','evidence':'上轮已回首页'}]}
+        rows=suite.resumed_coverage(previous)
+        self.assertEqual(rows[0],previous['coverage'][0]);self.assertEqual(rows[-1]['status'],'pending')
+        self.assertNotIn('evidence',rows[-1]);self.assertEqual(previous['coverage'][-1]['status'],'observed')
+        previous['coverage'][1]['status']='blocked'
+        self.assertEqual(suite.resumed_coverage(previous)[-1]['status'],'observed')
+
+    def test_file_controls_do_not_authorize_new_business_forms(self):
+        flow={'id':'files','name':'附件测试','no_form_submit':True,'parameters':[],'steps':['打开报修附件上传测试文件，不提交工单']}
+        with tempfile.TemporaryDirectory() as tmp,patch.object(suite,'OUT',Path(tmp)):
+            cfg=suite.payload(flow)['ai_live']
+        self.assertFalse(cfg['form_submit']);self.assertTrue(cfg['scope_no_business_submit']);self.assertFalse(cfg['scope_readonly'])
+
+    def test_readonly_goal_has_no_general_form_write_authorization(self):
+        flow={'id':'map','name':'地图预览','readonly':True,'parameters':[],'steps':['检查地图预览']}
+        with tempfile.TemporaryDirectory() as tmp,patch.object(suite,'OUT',Path(tmp)):
+            cfg=suite.payload(flow)['ai_live']
+        self.assertTrue(cfg['scope_readonly']);self.assertFalse(cfg['form_submit'])
+        self.assertIn('地图预览（map）',cfg['goal']);self.assertNotIn('表单数据可自动生成并填写保存',cfg['goal'])
     def test_first_launch_refreshes_planned_data_but_retry_keeps_it(self):
         flow={'id':'sample','name':'测试','parameters':[],'steps':['填写并提交']}
         with tempfile.TemporaryDirectory() as tmp,patch.object(suite,'OUT',Path(tmp)):
@@ -45,3 +67,19 @@ class SuiteQueueTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp,patch.object(suite,'OUT',Path(tmp)):
             rows=workflow_coverage.requirements(suite.payload(flow)['ai_live']['goal'])
         self.assertEqual([r['id'] for r in rows],['step_1','step_2'])
+
+    def test_nonquota_review_preserves_completed_submissions_for_resume(self):
+        import json
+        flow={'id':'sample','name':'test','steps':[]}
+        result={'termination':'incomplete_workflow','termination_detail':'missing independent branch',
+                'steps':[{'action':'tap','result':'executed'}],
+                'coverage':[{'id':'step_1','requirement':'Submit form','status':'observed','evidence':'HTTP200 once'}]}
+        job={'id':'job','batch':'batch','status':'review','logs':[],'ai_operator':result}
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);out=root/'suite';out.mkdir();state=out/'progress.json'
+            state.write_text(json.dumps({'items':[{'id':'sample','state':'running','batch':'batch','launched':1}]}))
+            report=root/'reports/job/report.json';report.parent.mkdir(parents=True);report.write_text('{}')
+            with patch.object(suite,'ROOT',root),patch.object(suite,'OUT',out),patch.object(suite,'STATE',state),patch.object(suite,'flows',return_value=[flow]),patch.object(suite,'api',return_value={'jobs':[job]}),patch.object(suite.subprocess,'run'),patch.object(suite.time,'sleep'):
+                suite.main()
+            self.assertEqual(json.loads((out/'sample/resume.json').read_text()),result)
+            self.assertEqual(json.loads(state.read_text())['status'],'needs_agent_review')
