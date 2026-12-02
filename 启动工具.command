@@ -17,8 +17,10 @@ for attempt in {1..20}; do
   sleep 1
 done
 if /usr/bin/curl --noproxy '*' -sf http://127.0.0.1:8765/api/jobs >/dev/null; then
-  open http://127.0.0.1:8765
+  [[ "${DEVICECHECK_DESKTOP:-0}" == 1 ]] || open http://127.0.0.1:8765
   exit 0
 fi
-(sleep 1; open http://127.0.0.1:8765) &
+if [[ "${DEVICECHECK_DESKTOP:-0}" != 1 ]]; then
+  (sleep 1; open http://127.0.0.1:8765) &
+fi
 /usr/bin/python3 app.py
