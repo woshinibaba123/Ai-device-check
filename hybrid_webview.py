@@ -7,6 +7,7 @@ import shutil
 import subprocess
 from pathlib import Path
 import automation
+import runtime_metrics
 
 class H5InputMismatch(AssertionError):
     """Input was attempted, but its actual value did not match locally."""
@@ -116,34 +117,98 @@ const targets=()=>[...document.querySelectorAll('body *')].filter(e=>visible(e)&
 """
 
 
+class AddressValidationIncomplete(RuntimeError):
+    """Address validation did not reach a confirmed state."""
+
+
 class DOMTargetMissing(AssertionError):
     """No DOM target exists; no mutation was sent."""
 
 
 class WebView:
-    def __init__(self,explorer):self.e=explorer
-    @__import__('runtime_metrics').timed('webview_connect')
+    def __init__(self,explorer,discovery_wait=0,*,reuse_context=False,origin='general'):
+        self.e=explorer
+        self.discovery_wait=discovery_wait
+        self.reuse_context=reuse_context
+        self.origin=origin
+
+    @runtime_metrics.timed('webview_context_cached_switch')
+    def _switch_cached_context(self,name):
+        self.e.call('POST',self.e.base+'/context',{'name':name})
+
+    @runtime_metrics.timed('webview_connect')
     def __enter__(self):
         e=self.e
         active=getattr(e,'_active_webview_context',None)
-        if isinstance(active,tuple) and active[0]==e.base:return self
-        contexts=e.call('GET',e.base+'/contexts')
-        if not isinstance(contexts,list):raise RuntimeError('WebView上下文列表不可用')
+        if isinstance(active,tuple) and active[0]==e.base:
+            runtime_metrics.emit('webview_context',origin=self.origin,outcome='already_active')
+            return self
         package=getattr(e,'app_package','') or getattr(e,'app_bundle','')
-        choices=[c for c in contexts if c.startswith('WEBVIEW') and package and (c=='WEBVIEW_'+package or c.startswith('WEBVIEW_'+package+':'))]
-        if len(choices)!=1:raise RuntimeError('未发现唯一的被测 App WebView，请先打开 H5 页面并启用调试')
-        try:e.call('POST',e.base+'/context',{'name':choices[0]})
-        except Exception:
-            try:e.call('POST',e.base+'/context',{'name':'NATIVE_APP'})
-            except Exception:pass
-            raise
-        if isinstance(getattr(e,'capability_record',None),dict):e.capability_record['webview_dom']='context_connected'
-        e._active_webview_context=(e.base,choices[0])
+        cached=getattr(e,'_webview_context_cache',None)
+        if self.reuse_context and isinstance(cached,tuple):
+            session,name,expires=cached
+            if session==e.base and name=='WEBVIEW_'+package and time.monotonic()<expires:
+                try:
+                    self._switch_cached_context(name)
+                except Exception as error:
+                    e._webview_context_cache=None
+                    runtime_metrics.emit('webview_context',origin=self.origin,outcome='fallback')
+                    if e.stopped():raise
+                    try:e.call('POST',e.base+'/context',{'name':'NATIVE_APP'})
+                    except Exception:raise error
+                else:
+                    self._mark_connected(name)
+                    runtime_metrics.emit('webview_context',origin=self.origin,outcome='hit')
+                    return self
+            else:
+                runtime_metrics.emit('webview_context',origin=self.origin,outcome='expired_or_session_changed')
+        else:
+            runtime_metrics.emit('webview_context',origin=self.origin,outcome='cold' if self.reuse_context else 'ineligible')
+        if self.reuse_context:e._webview_context_cache=None
+        deadline=time.monotonic()+self.discovery_wait
+        while True:
+            contexts=e.call('GET',e.base+'/contexts')
+            if not isinstance(contexts,list):raise RuntimeError('WebView上下文列表不可用')
+            choices=[c for c in contexts if isinstance(c,str) and package and
+                     (c=='WEBVIEW_'+package or c.startswith('WEBVIEW_'+package+':'))]
+            if len(choices)==1:break
+            if not package or time.monotonic()>=deadline or e.stopped():
+                raise RuntimeError('未发现唯一的被测 App WebView，请先打开 H5 页面并启用调试')
+            time.sleep(.3)
+        for attempt in range(2):
+            try:
+                e.call('POST',e.base+'/context',{'name':choices[0]})
+                break
+            except Exception as error:
+                try:e.call('POST',e.base+'/context',{'name':'NATIVE_APP'})
+                except Exception:raise error
+                if (attempt or not self.discovery_wait or e.stopped() or
+                        'chromedriver crashed during startup' not in str(error).lower()):
+                    raise
+                e.log('ChromeDriver 启动失败，恢复原生上下文后重新接入一次，业务操作尚未发送')
+                time.sleep(.5)
+                if e.stopped():raise
+        name=choices[0]
+        if self.reuse_context and name=='WEBVIEW_'+package:
+            # Periodically recheck uniqueness even if the old name still works.
+            e._webview_context_cache=(e.base,name,time.monotonic()+30)
+        self._mark_connected(name)
         return self
+
+    def _mark_connected(self,name):
+        e=self.e
+        if isinstance(getattr(e,'capability_record',None),dict):e.capability_record['webview_dom']='context_connected'
+        e._active_webview_context=(e.base,name)
+
     def __exit__(self,*args):
-        if getattr(self.e,'prefer_webview',False) is True and not args[0]:return
-        try:self.e.call('POST',self.e.base+'/context',{'name':'NATIVE_APP'})
-        finally:self.e._active_webview_context=None
+        e=self.e
+        if args[0] and self.reuse_context:e._webview_context_cache=None
+        if getattr(e,'prefer_webview',False) is True and not args[0]:return
+        try:e.call('POST',e.base+'/context',{'name':'NATIVE_APP'})
+        except Exception:
+            if self.reuse_context:e._webview_context_cache=None
+            raise
+        finally:e._active_webview_context=None
     def js(self,script,args=None,*,read_only=False):
         try:
             result=self.e.call('POST',self.e.base+'/execute/sync',{'script':script,'args':args or []})
@@ -154,19 +219,86 @@ class WebView:
             # Mutations are never replayed after an uncertain driver response.
             if not read_only or not re.search(r'no such window|web view not found|target window already closed',str(error),re.I):raise
             e=self.e
+            if self.reuse_context:e._webview_context_cache=None
             handles=e.call('GET',e.base+'/window/handles')
             if not isinstance(handles,list) or len(handles)!=1:raise RuntimeError('H5 窗口已失效，未找到唯一的新窗口；未重复填写') from error
             e.call('POST',e.base+'/window',{'handle':handles[0]})
             return e.call('POST',e.base+'/execute/sync',{'script':script,'args':args or []})
+    def return_to_address_list(self, stopped, sleep):
+        """Close the address picker, then the editor, using their own controls."""
+        from excel_execution_policy import DISTANCE_DIALOG
+        state_script=DOM_TARGETS+"""
+const route=location.hash.split('?')[0];
+const editor=document.querySelector('.store-address-edit .location-picker');
+const form=editor?.querySelector('.lp-address-form-panel');
+const buttons=editor?[...editor.querySelectorAll('.lp-toolbar > button:first-child')].filter(
+  e=>visible(e)&&!e.disabled&&e.getAttribute('aria-disabled')!=='true'): [];
+return {route, stage:editor?(form&&visible(form)?'form':editor.className):'',
+        back:buttons.length===1?buttons[0]:null, dialog:activeDialog?text(activeDialog):'',
+        editorBackStaysInWebView:window.history.length>1,
+        ready:[...document.querySelectorAll('input[type=search]')].some(e=>visible(e)&&!e.disabled&&!e.readOnly)};
+"""
+        previous=None
+        actions=0
+        for _ in range(10):
+            if stopped():return False
+            state=self.js(state_script,read_only=True)
+            route=state.get('route')
+            dialog=state.get('dialog')
+            if route=='#/storeAddressManage':
+                if state.get('ready') and not dialog:return True
+                sleep(.3)
+                continue
+            if route not in ('#/storeAddressManage/edit','#/storeAddressManage/history'):return False
+            boundary=(route,state.get('stage'),dialog)
+            if boundary==previous or actions>=3:
+                sleep(.3)
+                continue
+            if dialog:
+                if DISTANCE_DIALOG not in dialog:return False
+                self.perform({'action':'web_address_confirm','value':'.van-dialog__cancel',
+                              'messages':[DISTANCE_DIALOG],'distance_choice':'cancel','required':True})
+            elif route=='#/storeAddressManage/edit' and state.get('stage'):
+                if state['stage']=='form' and state.get('editorBackStaysInWebView') is False:return False
+                button=state.get('back') or {}
+                eid=button.get(automation.ELEMENT) or button.get('ELEMENT')
+                if not eid:
+                    sleep(.3)
+                    continue
+                # Dismiss editor UI via its own cancel/back handler, never the OS Back key.
+                self.e.call('POST',self.e.base+'/element/'+eid+'/click',{})
+            else:
+                self.perform({'action':'web_back'})
+            previous=boundary
+            actions+=1
+            sleep(.3)
+        return False
+
+    @runtime_metrics.timed('webview_page_check')
+    def form_page(self):
+        """Return a reusable H5 page identity only while the document is interactive."""
+        return self.js("""
+if(document.readyState==='loading'||!document.body)return null;
+const visible=e=>e.getClientRects().length&&getComputedStyle(e).visibility!=='hidden';
+if([...document.querySelectorAll('input[type=password],.van-dialog,[role=dialog],.van-popup')].some(visible))return null;
+return location.origin+location.pathname+location.hash.split('?')[0]+'@'+performance.timeOrigin;
+""",read_only=True)
+
+    def diagnostic_snapshot(self):
+        from pathlib import Path
+        install=(Path(__file__).parent/'h5_diagnostics.js').read_text()
+        return self.js(install+"""
+const s=window.__devicecheckDiagnosticsV1;
+return {route:location.origin+location.pathname+location.hash.split('?')[0],
+        ready:!!s?.ready,sample:s?.sample?.(),events:s?.events||[]};
+""")
+
     def collect_diagnostics(self):
         monitor=getattr(self.e,'diagnostics_monitor',None)
         if monitor is None or monitor.busy or not monitor.enabled():return
         monitor.busy=True
         try:
-            from pathlib import Path
-            self.js((Path(__file__).parent/'h5_diagnostics.js').read_text())
-            data=self.js("const s=window.__devicecheckDiagnosticsV1;return {route:location.origin+location.pathname+location.hash.split('?')[0],ready:!!s?.ready,sample:s?.sample?.(),events:s?.events||[]}",read_only=True)
-            monitor.observe_h5(data)
+            monitor.observe_h5(self.diagnostic_snapshot())
         finally:
             monitor.busy=False
 
@@ -196,7 +328,7 @@ return {viewport_width:innerWidth,viewport_height:innerHeight,title:clean(docume
             if getattr(self.e,'excel_observation_mode',False) is not True:raise RuntimeError('页面观察仅用于Excel观察记录模式')
             data=self.js("""const [by,value]=arguments;
 const visible=e=>{if(!e||typeof e.getBoundingClientRect!=='function'||e.closest?.('#__vconsole'))return false;const r=e.getBoundingClientRect(),s=getComputedStyle(e);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'};
-const out={messages:[...document.querySelectorAll('[role=alert],.van-toast,.van-field__error-message,.van-empty__description,.el-form-item__error,[class*=empty]')].filter(visible).filter(e=>!e.querySelector('input,textarea')).map(e=>(e.innerText||'').trim().slice(0,160)).filter(Boolean).slice(0,12)};
+const out={route:location.hash.split('?')[0],messages:[...document.querySelectorAll('[role=alert],.van-toast,.van-field__error-message,.van-empty__description,.el-form-item__error,[class*=empty]')].filter(visible).filter(e=>!e.querySelector('input,textarea')).map(e=>(e.innerText||'').trim().slice(0,160)).filter(Boolean).slice(0,12)};
 if(!by)return out;
 let nodes=[];
 try {
@@ -211,6 +343,7 @@ return {...out,total_dom_count:nodes.length,match_count:shown.length,has_data:sh
             data=data or {}
             result={'action':action,'status':'unavailable' if data.get('selector_error') else 'observed',
                     'messages':[automation.redact(m,self.e.secrets) for m in data.get('messages',[])],
+                    'address_list':data.get('route')=='#/storeAddressManage',
                     'note':automation.redact(step.get('text') or (step.get('value','') if not step.get('by') else ''),self.e.secrets)}
             if step.get('by'):
                 result.update(by=step['by'],selector=step.get('value'),measurement='rendered_dom_matches_not_backend_total')
@@ -232,40 +365,177 @@ groups[0].e.click();return 'header';""")
                 raise H5BackUnavailable('H5 返回未执行：可交互候选数='+str(result.get('count'))+'，候选='+__import__('json').dumps(result.get('candidates',[]),ensure_ascii=False))
             return {'action':action,'strategy':result}
         if action=='web_address_confirm':
+            runtime_metrics.emit('address_validation',stage='confirmation_wait')
             messages=step.get('messages')
             if not isinstance(messages,list) or not messages:raise ValueError('地址确认缺少预期弹窗文案')
-            deadline=time.monotonic()+20
+            choice=step.get('distance_choice')
+            started=time.monotonic()
+            deadline=started+20
+            monitor=getattr(self.e,'diagnostics_monitor',None)
+            api_cursor=step.get('address_validation_api_cursor')
+            next_api_sample=started
             while True:
-                state=self.js(DOM_TARGETS+"""return {route:location.hash.split('?')[0],dialog:activeDialog?text(activeDialog):'',form:[...document.querySelectorAll('.store-address-edit__address-choice')].some(visible)};""",read_only=True)
+                if monitor is not None and api_cursor is not None and time.monotonic()>=next_api_sample:
+                    self.collect_diagnostics()
+                    api_events=monitor.result['api_events']
+                    for event in api_events[api_cursor:]:
+                        if event.get('method')=='GET' and event.get('url','').split('?')[0].endswith('/map/span/rule'):
+                            runtime_metrics.emit('address_validation',stage='distance_rule_response',
+                                                 failed=bool(event.get('failed')))
+                    api_cursor=len(api_events)
+                    next_api_sample=time.monotonic()+1
+
+                state=self.js(DOM_TARGETS+"""
+const cancel=arguments[0]==='cancel';
+const buttons=activeDialog?[...activeDialog.querySelectorAll(cancel?'.van-dialog__cancel':'.van-dialog__confirm')].filter(
+  e=>visible(e)&&!e.disabled&&e.getAttribute('aria-disabled')!=='true'&&(cancel?['取消']:['确认','确认更新']).includes(text(e))):[];
+return {route:location.hash.split('?')[0],dialog:activeDialog?text(activeDialog):'',
+        confirm:buttons.length===1?buttons[0]:null,
+        form:[...document.querySelectorAll('.store-address-edit__address-choice')].some(visible),
+        picker:[...document.querySelectorAll('.lp-map-area,.lp-manual')].some(visible),
+        rejected:[...document.querySelectorAll('.van-toast,.lp-manual [role=alert],.lp-manual .van-field__error-message')]
+          .some(e=>visible(e)&&/地址(?:校验|验证|解析)失败|无法校验地址/.test(text(e)))};
+""",[choice],read_only=True)
                 if state.get('route')!='#/storeAddressManage/edit':raise RuntimeError('不在地址编辑页，未点击确认')
+                if state.get('rejected'):
+                    runtime_metrics.emit('address_validation',stage='rejected')
+                    raise AddressValidationIncomplete('页面明确提示地址校验失败，未重复确认')
                 if state.get('dialog'):
+                    runtime_metrics.emit('address_validation',stage='dialog_seen')
                     if not any(message in state['dialog'] for message in messages):raise AssertionError('出现非预期地址确认弹窗，未点击')
-                    proof=self.perform({'action':'web_tap','by':'css','value':'.van-dialog__confirm'})
-                    return {'action':action,'dialog':state['dialog'],'confirmed_once':True,'click':proof}
-                if state.get('form'):return {'action':action,'dialog_present':False,'confirmed_once':False}
-                if self.e.stopped() or time.monotonic()>=deadline:raise RuntimeError('地址校验未完成，未重复确认')
+                    if step.get('required') or choice:
+                        button=state.get('confirm') or {}
+                        eid=button.get(automation.ELEMENT) or button.get('ELEMENT')
+                        label='取消' if choice=='cancel' else '确认'
+                        if not eid:raise RuntimeError('远距离弹窗已出现，但未找到唯一可点击的'+label+'按钮')
+                        if self.e.stopped():raise RuntimeError('用户停止，未点击'+label)
+                        self.e.call('POST',self.e.base+'/element/'+eid+'/click',{})
+                        proof={'matched':True}
+                    else:
+                        proof=self.perform({'action':'web_tap','by':'css','value':'.van-dialog__confirm'})
+                    runtime_metrics.emit('address_validation',stage='dialog_handled',duration_ms=round((time.monotonic()-started)*1000))
+                    self.e.log('已处理地址确认弹窗：'+('取消' if choice=='cancel' else '确认'))
+                    return {'action':action,'dialog':state['dialog'],'confirmed_once':choice!='cancel',
+                            'cancelled_once':choice=='cancel','click':proof}
+                if (state.get('form') and not step.get('required')
+                        and (not choice or not state.get('picker') and time.monotonic()-started>=1)):
+                    runtime_metrics.emit('address_validation',stage='editor_returned',duration_ms=round((time.monotonic()-started)*1000))
+                    return {'action':action,'dialog_present':False,'confirmed_once':False}
+                if self.e.stopped():raise RuntimeError('用户停止，未点击地址确认')
+                if time.monotonic()>=deadline:
+                    runtime_metrics.emit('address_validation',stage='timeout',picker_open=bool(state.get('picker')))
+                    if step.get('required'):raise AssertionError('未出现预期的远距离确认弹窗')
+                    raise AddressValidationIncomplete('地址校验未完成，未重复确认')
                 time.sleep(.3)
-        target_script=DEBUG_OVERLAY_SETUP+DOM_TARGETS+'''const [by,value,clickable,firstMatch]=arguments;
+        if action=='web_tap' and step.get('value')=='确认使用该地址':
+            deadline=time.monotonic()+12
+            while True:
+                selection=self.js("""
+const picker=document.querySelector('.location-picker')?.__vue__;
+if(!picker)return {ready:false,reason:'picker_missing'};
+const selected=picker.selected;
+return {ready:picker.mapStatus==='ready'&&selected?.resolution==='resolved'&&!!selected.position,
+        map_status:picker.mapStatus,resolution:selected?.resolution};
+""",read_only=True)
+                if selection.get('ready'):
+                    runtime_metrics.emit('address_validation',stage='selection_ready')
+                    break
+                if self.e.stopped():raise RuntimeError('用户停止，未确认地图选点')
+                if time.monotonic()>=deadline:
+                    runtime_metrics.emit('address_validation',stage='selection_not_ready',
+                                         map_status=selection.get('map_status'),
+                                         resolution=selection.get('resolution'))
+                    raise AddressValidationIncomplete('地图落点尚未解析为有效地址，未点击确认使用该地址')
+                time.sleep(.3)
+        target_script=DEBUG_OVERLAY_SETUP+DOM_TARGETS+'''const [by,value,clickable,writingInput,draggingMap,addressFormTap,firstMatch,searchStore,mapSelection]=arguments;
+if(addressFormTap&&(location.hash.split('?')[0]!=='#/storeAddressManage/edit'||activeDialog))return {count:0};
+const picker=draggingMap?document.querySelector('.location-picker')?.__vue__:null;
+if(picker&&typeof picker.mapStatus==='string'&&picker.mapStatus!=='ready')return {count:0};
 let found=[];
 if(by==='css')found=[...document.querySelectorAll(value)];
 else if(by==='xpath'){const r=document.evaluate(value,document,null,XPathResult.ORDERED_NODE_SNAPSHOT_TYPE,null);for(let i=0;i<r.snapshotLength;i++)found.push(r.snapshotItem(i));}
 else found=(clickable?targets():[...document.querySelectorAll('body *')]).filter(e=>text(e)===value.trim().replace(/\\s+/g,' '));
-found=found.filter(visible);found=found.filter(e=>!found.some(c=>c!==e&&e.contains(c)));
-if(!found.length||found.length!==1&&!firstMatch)return {count:found.length};const e=found[0];return {count:found.length,element:e,debug_switch_hidden:hiddenDebugSwitches>0,secure:e.type==='password',label:text(e),address_validation:location.hash.split('?')[0]==='#/storeAddressManage/edit'&&e.matches('.lp-manual button[type=submit].lp-primary')&&text(e)==='提交并校验',editable:['INPUT','TEXTAREA'].includes(e.tagName),maxlength:e.maxLength,value:['INPUT','TEXTAREA'].includes(e.tagName)?e.value:null};'''
-        target_args=[step.get('by','text'),step['value'],action in ('web_tap','web_input','web_save'),getattr(self.e,'excel_observation_mode',False) is True]
-        info=self.js(target_script,target_args,read_only=True)
+if(searchStore)found=found.filter(e=>e.closest('.store-address-page__card')&&text(e)===searchStore);
+const selectorMatches=found.length;
+if(mapSelection)found=found.filter(e=>!e.disabled&&e.getAttribute('aria-disabled')!=='true'&&getComputedStyle(e).pointerEvents!=='none');
+found=found.filter(e=>visible(e)&&(!writingInput||!activeDialog||activeDialog.contains(e)));found=found.filter(e=>!found.some(c=>c!==e&&e.contains(c)));
+if(!found.length||found.length!==1&&!firstMatch)return {count:found.length,selectorMatches};const e=found[0];return {count:found.length,element:e,debug_switch_hidden:hiddenDebugSwitches>0,secure:e.type==='password',label:text(e),address_validation:location.hash.split('?')[0]==='#/storeAddressManage/edit'&&e.matches('.lp-manual button[type=submit].lp-primary')&&text(e)==='提交并校验',editable:['INPUT','TEXTAREA'].includes(e.tagName),maxlength:e.maxLength,value:['INPUT','TEXTAREA'].includes(e.tagName)?e.value:null};'''
+        address_form_tap=action=='web_tap' and step.get('require_address_editor') is True
         observing=getattr(self.e,'excel_observation_mode',False) is True
-        # Async geocoding/search may keep the same native screen signature.
-        # Poll only discovery; never repeat a click, input or save.
-        if info.get('count')==0 and (action in ('web_tap','web_input','web_save','web_drag') or not observing and action in ('web_assert','web_assert_input')):
+        search_lookup=step.get('search_assertion') if action=='web_assert' else None
+        target_args=[step.get('by','text'),step['value'],action in ('web_tap','web_input','web_save'),
+                     action=='web_input',action=='web_drag',address_form_tap,observing]
+        if search_lookup and step.get('by')=='css':
+            target_args.append(' '.join(search_lookup[0].split()))
+        if action=='web_tap' and step.get('map_keyword'):
+            target_args.extend([None,True])
+        info=self.js(target_script,target_args,read_only=True)
+        if info.get('count')==0 and search_lookup and action=='web_assert':
+            store,first_event=search_lookup
+            monitor=getattr(self.e,'diagnostics_monitor',None)
+            deadline=time.monotonic()+4
+            while not self.e.stopped() and time.monotonic()<deadline:
+                if monitor is not None:
+                    from address_case_execution import store_query_was_empty
+                    self.collect_diagnostics()
+                    if store_query_was_empty(monitor.result['api_events'][first_event:],store):
+                        runtime_metrics.emit('store_search_assertion',outcome='empty')
+                        break
+                time.sleep(.3)
+                info=self.js(target_script,target_args,read_only=True)
+                if info.get('count'):
+                    runtime_metrics.emit('store_search_assertion',outcome='matched')
+                    break
+            else:
+                runtime_metrics.emit('store_search_assertion',outcome='stopped' if self.e.stopped() else 'timeout')
+        # Terminal search evidence can end read-only discovery before the generic timeout.
+        if info.get('count')==0 and (action in ('web_tap','web_input','web_save','web_drag') or not search_lookup and not observing and action in ('web_assert','web_assert_input')):
             deadline=time.monotonic()+15
+            next_api_sample=0
+            map_settled=False
+            monitor=getattr(self.e,'diagnostics_monitor',None)
+            store_lookup=step.get('store_lookup')
+            map_keyword=step.get('map_keyword')
             while info.get('count')==0 and not self.e.stopped() and time.monotonic()<deadline:
+                if store_lookup and monitor is not None and time.monotonic()>=next_api_sample:
+                    from address_case_execution import store_query_was_empty
+                    store,first_event=store_lookup
+                    self.collect_diagnostics()
+                    if store_query_was_empty(monitor.result['api_events'][first_event:],store):
+                        raise DOMTargetMissing('门店查询已返回空列表：'+store)
+                    next_api_sample=time.monotonic()+1
+                if map_keyword:
+                    done=self.js("""
+const picker=document.querySelector('.location-picker')?.__vue__;
+return !!picker && picker.keyword?.trim()===arguments[0] && picker.resultKind==='search' &&
+       ['ready','empty','failed'].includes(picker.searchStatus);
+""",[map_keyword.strip()],read_only=True) is True
+                    if done and map_settled:
+                        runtime_metrics.emit('map_search',outcome='terminal_without_target')
+                        break
+                    map_settled=done
                 time.sleep(.3)
                 info=self.js(target_script,target_args,read_only=True)
         if info.get('secure'):raise RuntimeError('H5 密码字段由专用登录流程处理')
         if observing and action in ('web_assert','web_assert_input'):
             return {'action':action,'selector':step['value'],'present':bool(info.get('count')),'match_count':info.get('count',0),'actual_text':info.get('label',''),'actual_value':info.get('value'),'expected_text':step.get('text'),'selection_policy':'first_match'}
-        if info.get('count')==0:raise DOMTargetMissing('H5 DOM 未找到目标：'+step['value'])
+        if info.get('count')==0:
+            if action=='web_tap' and 'lp-results' in step['value']:
+                candidates=self.js(DOM_TARGETS+"""
+const items=[...document.querySelectorAll('.lp-results li')].filter(visible);
+return {count:items.length,labels:items.slice(0,5).map(e=>text(e).slice(0,128))};
+""",read_only=True) or {}
+                count=candidates.get('count')
+                if count==0:
+                    runtime_metrics.emit('map_search',outcome='no_visible_candidates',candidate_count=0)
+                    raise DOMTargetMissing('地图搜索未返回可见候选，未执行选点')
+                labels='；'.join(automation.redact(label,self.e.secrets) for label in candidates.get('labels',[]))
+                if count:
+                    outcome='matched_unavailable' if info.get('selectorMatches') else 'candidate_mismatch'
+                    runtime_metrics.emit('map_search',outcome=outcome,candidate_count=count)
+                    detail='匹配候选不可点击' if info.get('selectorMatches') else '可见候选未匹配预期选点'
+                    raise DOMTargetMissing(f'地图搜索返回 {count} 条，但未找到匹配的可点击选点（{detail}）。候选：{labels}')
+            raise DOMTargetMissing('H5 DOM 未找到目标：'+step['value'])
         if info.get('count')!=1 and not observing:raise AssertionError('H5 控件未唯一匹配：'+step['value']+'（'+str(info.get('count',0))+' 个）')
         if info.get('secure'):raise RuntimeError('H5 密码字段由专用登录流程处理')
         element=info['element'];eid=element.get(automation.ELEMENT) or element.get('ELEMENT')
@@ -314,12 +584,14 @@ if(!found.length||found.length!==1&&!firstMatch)return {count:found.length};cons
             if not info.get('editable'):raise RuntimeError('目标不是 H5 输入框')
             if info.get('value') == step['text']:
                 return {'action':action,'selector':step['value'],'matched':True,'input_unchanged':True}
-            self.e.call('POST',self.e.base+'/element/'+eid+'/clear',{})
-            # Notify controlled H5 inputs of the empty value before typing.
-            self.js('''const e=arguments[0];const proto=e.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
-const setter=Object.getOwnPropertyDescriptor(proto,'value').set;
-setter.call(e,'');e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));''',[element])
-            self.e.call('POST',self.e.base+'/element/'+eid+'/value',{'text':step['text']})
+            if info.get('value')!='':
+                self.e.call('POST',self.e.base+'/element/'+eid+'/clear',{})
+                # Notify controlled H5 inputs of the empty value before typing.
+                self.js('''const e=arguments[0];const proto=e.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
+    const setter=Object.getOwnPropertyDescriptor(proto,'value').set;
+    setter.call(e,'');e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));''',[element])
+            if step['text']:
+                self.e.call('POST',self.e.base+'/element/'+eid+'/value',{'text':step['text']})
         elif action=='web_assert_input':
             if info.get('value')!=step['text']:
                 limit=info.get('maxlength')

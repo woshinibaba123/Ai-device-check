@@ -1,5 +1,6 @@
 """Standalone printable run report with original API evidence."""
 import json
+from collections import Counter
 from datetime import datetime
 from html import escape
 
@@ -16,7 +17,15 @@ def render(job):
     passed=sum(s.get('status') in ('passed','success') or s.get('success') is True for s in steps)
     failed=sum(s.get('status') in ('failed','error') or s.get('success') is False for s in steps)
     checks=(job.get('ai_operator') or {}).get('coverage',[])
-    if checks:
+    cases=job.get('case_results')
+    if cases is not None:
+        counts=Counter(case.get('result') for case in cases)
+        metrics=[(len(cases),'已记录用例'),(counts['pass'],'用例通过'),(counts['fail'],'用例失败'),
+                 (counts['blocked'],'执行受阻'),(counts['skip'],'用例跳过'),
+                 (sum(bool(case.get('review_items')) for case in cases),'含复核项'),
+                 (sum(len(case.get('steps',[])) for case in cases),'已记录步骤'),(len(events),'接口调用')]
+        stats_note=''
+    elif checks:
         observed=sum(c.get('status')=='observed' for c in checks)
         blocked=sum(c.get('status')=='blocked' for c in checks)
         pending=len(checks)-observed-blocked
@@ -56,6 +65,20 @@ def render(job):
         elapsed=(s.get('timings') or {}).get('total_ms',s.get('elapsed_ms'))
         timing=f'{elapsed/1000:.2f}秒' if isinstance(elapsed,(int,float)) else '未采集'
         rows.append(f'<tr><td>#{i}</td><td><b>{e(action)} · {e(s.get("label") or s.get("instruction") or s.get("target") or "页面")}</b></td><td>{timing}</td></tr>')
+    execution_html=f'<section><h2>执行步骤 · {len(steps)} 项</h2><p>自动化处理耗时包含页面观察、AI 识别与决策、定位和操作执行。</p><table><thead><tr><th>#</th><th>步骤与执行说明</th><th>自动化处理耗时</th></tr></thead><tbody>{"".join(rows)}</tbody></table></section>'
+    if cases is not None:
+        case_rows=[]
+        labels={'pass':'通过','fail':'失败','blocked':'执行受阻','skip':'跳过','review':'待复核'}
+        for case in cases:
+            result=case.get('result','')
+            case_rows.append(f'<tr><td>{e(case.get("id"))}</td><td>{e(case.get("title"))}</td>'
+                             f'<td>{e(labels.get(result,result))}</td><td>{len(case.get("steps",[]))}</td>'
+                             f'<td>{e(case.get("reason"))}</td></tr>')
+        execution_html=(f'<section><h2>用例执行结果 · {len(cases)} 条</h2><table><thead>'
+                        '<tr><th>用例</th><th>标题</th><th>判定</th><th>已记录步骤</th><th>原因</th></tr>'
+                        f'</thead><tbody>{"".join(case_rows)}</tbody></table></section>')
+    elif not steps:
+        execution_html='<section><h2>执行步骤 · 0 项</h2><p>本次没有结构化步骤记录，执行过程见下方日志。</p></section>'
     navigation=[]
     other_observations=[]
     for row in (job.get('diagnostics') or {}).get('navigation',[]):
@@ -67,9 +90,23 @@ def render(job):
         is_transition=bool(row.get('from') and row.get('to') and row['from']!=row['to'] and status!='same_page_ready')
         target_rows=navigation if is_transition else other_observations
         target_rows.append(f'<tr><td>{e(row.get("from"))}</td><td>{e(row.get("to") or "未确认目标页面")}</td><td>{timing}</td><td>{outcome}</td></tr>')
-    navigation_html='<section><h2>页面切换时长</h2><p>包含自动化等待时间；未确认就绪的记录不代表加载完成。</p><table><tr><th>原页面</th><th>目标页面</th><th>时长</th><th>结果</th></tr>'+''.join(navigation)+'</table>'+('' if navigation else '<p>本次未采集页面切换计时。</p>')+'</section>'
+    def navigation_table(headings, rows):
+        headers=''.join('<th scope="col">'+e(heading)+'</th>' for heading in headings)
+        return ('<div class="navigation-table-scroll"><table class="navigation-table">'
+                '<colgroup><col><col><col class="navigation-duration"><col class="navigation-result"></colgroup>'
+                '<thead><tr>'+headers+'</tr></thead><tbody>'+''.join(rows)+'</tbody></table></div>')
+
+    navigation_html='<section><h2>页面切换时长</h2><p>包含自动化等待时间；未确认就绪的记录不代表加载完成。</p>'
+    if navigation:
+        navigation_html+=navigation_table(('原页面','目标页面','时长','结果'),navigation)
+    else:
+        navigation_html+='<p>本次未采集页面切换计时。</p>'
+    navigation_html+='</section>'
     if other_observations:
-        navigation_html+='<details><summary>同页操作与未确认跳转的观察记录（不计入页面切换） · '+str(len(other_observations))+' 条</summary><table><tr><th>操作前页面</th><th>观察到的页面</th><th>观察时长</th><th>结果</th></tr>'+''.join(other_observations)+'</table></details>'
+        navigation_html+=('<details><summary>同页操作与未确认跳转的观察记录（不计入页面切换） · '
+                          +str(len(other_observations))+' 条</summary>'
+                          +navigation_table(('操作前页面','观察到的页面','观察时长','结果'),other_observations)
+                          +'</details>')
     transitions=[]
     for row in (job.get('diagnostics') or {}).get('webview_transitions',[]):
         values=[row.get(k) for k in ('total_ms','action_to_webview_ms','webview_to_h5_content_ms')]
@@ -135,7 +172,15 @@ def render(job):
 
     return '''<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>测试报告</title><style>
 *{box-sizing:border-box}body{margin:0;background:#f1f5f9;color:#1e293b;font:15px/1.65 -apple-system,BlinkMacSystemFont,"Microsoft YaHei",sans-serif}main{max-width:1260px;margin:48px auto;padding:0 24px}section{background:white;border-radius:22px;padding:32px 40px;margin-bottom:24px;box-shadow:0 2px 5px #10203009}h1{font-size:27px;margin:0 0 22px}h2{font-size:21px;border-left:5px solid #4083ff;padding-left:14px}header{display:flex;justify-content:space-between;align-items:start}.badge{display:inline-block;border-radius:24px;background:#64748b;color:white;padding:3px 15px;font-weight:700;white-space:nowrap}.success,.passed{background:#12a64e}.failed,.error{background:#e52329}.meta,code{background:#f1f5f9;border-radius:8px;padding:5px 12px}code{color:#2865ed}.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:18px;margin:26px 0}.stat{border:1px solid #dce5ef;background:#f8fafc;border-radius:15px;text-align:center;padding:18px}.stat strong{display:block;font-size:29px}.stat span{color:#718198}table{width:100%;border-collapse:collapse}th{text-align:left;background:#f8fafc;color:#718198}td,th{padding:18px 12px;border-bottom:1px solid #edf2f7;vertical-align:top}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f8fafc;border:1px solid #e0e7ef;border-radius:8px;padding:12px;font:13px/1.6 monospace}details{border-bottom:1px solid #e2e8f0;padding:18px 0}.execution-logs{border-bottom:0;padding:0}.execution-logs>summary{font-size:21px;font-weight:700;border-left:5px solid #4083ff;padding-left:14px}summary{cursor:pointer;overflow-wrap:anywhere}.screenshot-grid{display:flex;flex-wrap:wrap;gap:20px}.screenshot-card{margin:0;width:250px;max-width:100%;padding:10px;border:1px solid #e0e7ef;border-radius:8px}.screenshot-card figcaption{overflow-wrap:anywhere;font-size:13px}.screenshot-card img{margin:0;max-width:100%}img{max-width:230px;max-height:450px;margin:8px}p{overflow-wrap:anywhere}@media(max-width:700px){section{padding:20px}.stats{grid-template-columns:repeat(2,1fr)}main{padding:0 10px}table{display:block;overflow:auto}}@media print{body{background:white}main{margin:0;max-width:none}section{box-shadow:none;border:1px solid #eee}details,pre{break-inside:auto}.stats{break-inside:avoid}}
-</style><main>'''+f'''<section><button type="button" id="downloadReport" data-job="{e(job.get('id','report'))}">下载完整报告（HTML）</button><header><h1>{e(job.get('label') or 'DeviceCheck 测试报告')}</h1>{badge(job.get('status','unknown'))}</header><span class="meta">任务：{e(job.get('id'))}</span> <span class="meta">平台：{e(job.get('platform'))}</span><p>开始：{e(job.get('started'))}　结束：{e(job.get('finished'))}　<strong>总时长：{e(duration)}</strong></p><div class="stats">{stats_html}</div>{stats_note}{workbook_html}{monitoring_html}</section><section><h2>执行步骤 · {len(steps)} 项</h2><p>自动化处理耗时包含页面观察、AI 识别与决策、定位和操作执行，不代表点击本身或页面加载耗时；历史记录缺失的计时无法补回。</p><table><thead><tr><th>#</th><th>步骤与执行说明</th><th>自动化处理耗时</th></tr></thead><tbody>{''.join(rows)}</tbody></table>{'<p>本次没有结构化步骤记录，执行过程见下方日志。</p>' if not steps else ''}</section>{navigation_html}<section><h2>接口调用 · {len(events)} 项</h2><p>成功与失败请求均展示原始采集参数和返回结果；历史记录未采集的正文显示“—”。</p>{''.join(calls)}</section><section><details class="execution-logs"><summary>执行日志</summary><pre>{e(chr(10).join(job.get('logs',[])))}</pre></details></section><section><h2>截图</h2>{screenshots}</section></main>'''+DOWNLOAD_SCRIPT+'</html>'
+.navigation-table-scroll{max-width:100%;overflow-x:auto}
+.navigation-table{display:table;table-layout:fixed;min-width:560px}
+.navigation-table col.navigation-duration{width:9rem}
+.navigation-table col.navigation-result{width:12rem}
+.navigation-table td:nth-child(-n+2){overflow-wrap:anywhere}
+.navigation-table :is(th,td):nth-child(3){white-space:nowrap}
+.navigation-table td:nth-child(4){overflow-wrap:break-word}
+@media print{.navigation-table-scroll{overflow:visible}.navigation-table{min-width:0}}
+</style><main>'''+f'''<section><button type="button" id="downloadReport" data-job="{e(job.get('id','report'))}">下载完整报告（HTML）</button><header><h1>{e(job.get('label') or 'DeviceCheck 测试报告')}</h1>{badge(job.get('status','unknown'))}</header><span class="meta">任务：{e(job.get('id'))}</span> <span class="meta">平台：{e(job.get('platform'))}</span><p>开始：{e(job.get('started'))}　结束：{e(job.get('finished'))}　<strong>总时长：{e(duration)}</strong></p><div class="stats">{stats_html}</div>{stats_note}{workbook_html}{monitoring_html}</section>{execution_html}{navigation_html}<section><h2>接口调用 · {len(events)} 项</h2><p>成功与失败请求均展示原始采集参数和返回结果；历史记录未采集的正文显示“—”。</p>{''.join(calls)}</section><section><details class="execution-logs"><summary>执行日志</summary><pre>{e(chr(10).join(job.get('logs',[])))}</pre></details></section><section><h2>截图</h2>{screenshots}</section></main>'''+DOWNLOAD_SCRIPT+'</html>'
 
 
 DOWNLOAD_SCRIPT = r"""<script>

@@ -12,6 +12,7 @@ import build_config
 import login_probe
 import login_flow
 import ios_models
+import ios_real_device
 import matrix
 import automation
 import language_tests
@@ -76,11 +77,25 @@ class PipelineAPI:
 
 
 def pipeline_source_signature(project):
-    project=Path(project);digest=hashlib.sha256()
-    files=list((project/'lib').rglob('*.dart'))+list((project/'assets/i18n').glob('*.json'))
-    files += [project/name for name in ('pubspec.yaml','pubspec.lock','android/app/src/main/AndroidManifest.xml','android/app/build.gradle','android/app/build.gradle.kts') if (project/name).is_file()]
+    project = Path(project)
+    digest = hashlib.sha256(b'devicecheck-android-build-v2')
+    files = set((project/'lib').rglob('*.dart'))
+    for folder in ('assets', 'android/app/src', 'android/gradle', 'android/buildSrc/src'):
+        files.update(path for path in (project/folder).rglob('*') if path.is_file())
+    files.update(project/name for name in ('pubspec.yaml', 'pubspec.lock'))
+    for folder in ('android', 'android/app', 'android/buildSrc'):
+        for pattern in ('*.gradle', '*.gradle.kts', '*.properties', '*.pro'):
+            files.update((project/folder).glob(pattern))
     for file in sorted(files):
-        digest.update(str(file.relative_to(project)).encode());digest.update(file.read_bytes())
+        if not file.is_file():
+            continue
+        name = file.relative_to(project).as_posix().encode()
+        digest.update(len(name).to_bytes(4, 'big'))
+        digest.update(name)
+        with file.open('rb') as stream:
+            digest.update(os.fstat(stream.fileno()).st_size.to_bytes(8, 'big'))
+            for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                digest.update(chunk)
     return digest.hexdigest()
 
 
@@ -179,6 +194,7 @@ def devices():
     try: types=json.loads(types_result['output']).get('devicetypes',[]) if types_result['ok'] else []
     except (ValueError,TypeError): types=[]
     references=ios_models.references(types,found)
+    found.extend(ios_real_device.discover(command))
     return {'reference_profiles':references, 'devices': found, 'diagnostics': {'Android': android, 'iOS': ios, 'HarmonyOS': harmony}, 'adb': adb}
 
 def raw_request(method, path, data=None, timeout=None):
@@ -326,6 +342,8 @@ def run_job(jid, cfg):
                     app=''
                     log('设备已安装目标应用，跳过编译与安装，沿用当前登录状态直接运行。')
         cfg=execution_profile.normalize(cfg,runtime=True)
+        real_ios = cfg.get('platform') == 'iOS' and ios_real_device.is_udid(device)
+        real_ios_caps = ios_real_device.capabilities(cfg) if real_ios else {}
         login_cfg=cfg.get('login',{})
         proof=execution_profile.login_policy(login_cfg,cfg['execution_mode'])
         probe_name=cfg.get('login_probe')
@@ -500,7 +518,11 @@ def run_job(jid, cfg):
         if app: caps['appium:app'] = app
         if cfg.get('bundle'): caps['appium:appPackage' if platform == 'Android' else 'appium:bundleId'] = cfg['bundle']
         if not app and not cfg.get('bundle'): raise ValueError('请填写安装包路径或已安装 App 的包名。')
-        if platform == 'iOS':
+        if real_ios:
+            caps.update(real_ios_caps)
+            job['ios_real_device'] = True
+            log('正在连接 iOS 真机并启动 WebDriverAgent…')
+        elif platform == 'iOS':
             caps.update({'appium:isHeadless':True,'appium:wdaLaunchTimeout':180000})
             log('正在启动 iOS 模拟器…')
             command(['xcrun', 'simctl', 'boot', device])
@@ -558,7 +580,13 @@ def run_job(jid, cfg):
             caps['appium:uiautomator2ServerReadTimeout']=15000
             log('AI 自动化驱动响应上限：15 秒；读取失败后使用视觉恢复，操作不自动重放。')
         log('连接本机 Appium，创建测试会话…')
-        session = session_startup.create(caps, request, command, android_tools()[0] if platform=='Android' else None, log)
+        try:
+            session = session_startup.create(caps, request, command, android_tools()[0] if platform=='Android' else None, log)
+        except RuntimeError as error:
+            if not real_ios:
+                raise
+            raise RuntimeError('iOS 真机会话启动失败。请确认手机已解锁、信任此 Mac、开启开发者模式，'
+                               '并检查 Xcode 的 WDA 签名与被测 App Bundle ID。驱动返回：'+str(error)) from error
         sid = session['sessionId']
         tree_settings=compact_tree_settings(cfg.get('compact_ui_tree',False))
         if platform=='Android' and tree_settings:
@@ -586,7 +614,7 @@ def run_job(jid, cfg):
         key='appPackage' if platform=='Android' else 'bundleId'
         bundle=capabilities.get(key) or capabilities.get('appium:'+key) or cfg.get('bundle')
         if cfg.get('source_plan'):job['source_navigation']=cfg['source_plan']
-        if bundle:
+        if bundle and not real_ios:
             route_reader=source_navigation.RouteReader(platform,device,bundle,command,android_tools()[0])
         def tracked_call(method,path,data=None):
             last_progress[0]=time.monotonic()
@@ -653,7 +681,7 @@ def run_job(jid, cfg):
             explorer.web_probe=web_diagnostics_source.Probe(platform,device,bundle,cfg['web_manifest'],command,android_tools()[0])
             job['web_manifest']=cfg['web_manifest']
         explorer.diagnostic_clock=web_diagnostics_source.DeviceClock(platform,device,command,android_tools()[0])
-        if not getattr(explorer,'web_probe',None) and bundle:
+        if not real_ios and not getattr(explorer,'web_probe',None) and bundle:
             try:
                 explorer.web_probe=web_diagnostics_source.discover(platform,device,bundle,command,android_tools()[0])
                 if explorer.web_probe:log('已读取当前已安装测试包的 WebView 生命周期观察器。')
@@ -680,7 +708,7 @@ def run_job(jid, cfg):
                 (folder/'case-results.json').write_text(json.dumps(results,ensure_ascii=False,indent=2))
             results=language_workflow.run(explorer,cfg['case_book'],login_cfg,cfg['flow_index']['project'],log,suite_capture,suite_progress,control.sleep)
             job['login']=getattr(explorer,'login_result',{'status':'not_confirmed'})
-            job['status']='stopped' if job.get('stop_requested') else 'failed' if any(r['result']=='fail' for r in results) else 'review' if any(r['result']=='review' for r in results) else 'passed'
+            job['status']='stopped' if job.get('stop_requested') else 'failed' if any(r['result']=='fail' for r in results) else 'blocked' if any(r['result']=='blocked' for r in results) else 'review' if any(r['result']=='review' for r in results) else 'passed'
             return
         if cfg.get('language',{}).get('phase')=='before_login':job['language']=explorer.switch_language(cfg['language'])
         auth_planned=cfg.get('test_mode')=='cases' and any(c.get('plan',{}).get('start_state','home')!='home' for c in case_runner.preview(cfg['case_book'],cfg.get('cases',{}),cfg.get('flow_index'))['cases'] if c.get('plan'))
@@ -755,7 +783,7 @@ def run_job(jid, cfg):
                 results=case_runner.run(explorer,cfg['case_book'],cfg.get('cases',{}),log,case_capture,case_progress,lambda:job.get('stop_requested',False),control.sleep)
             job['case_results']=results
             if auth_planned:job['login']=getattr(explorer,'login_result',job['login'])
-            job['status']='stopped' if job.get('stop_requested') else 'failed' if any(r['result']=='fail' for r in results) else 'review' if any(r['result']=='review' for r in results) else 'passed'
+            job['status']='stopped' if job.get('stop_requested') else 'failed' if any(r['result']=='fail' for r in results) else 'blocked' if any(r['result']=='blocked' for r in results) else 'review' if any(r['result']=='review' for r in results) else 'passed'
             return
         if cfg.get('test_mode') == 'ai_live':
             explorer.business_groups=semantic_steps.load_groups(cfg.get('business_source') or cfg.get('source',''),cfg.get('h5_source',''))
@@ -900,7 +928,17 @@ def finalize_batch(jids):
         for jid in jids:
             job=JOBS.get(jid)
             if not job:continue
-            job.pop('stop_requested',None)
+            stop_requested = job.pop('stop_requested', False)
+            if job.get('status') in ('queued', 'running'):
+                job['status'] = 'stopped' if stop_requested else 'failed'
+                job['finished'] = time.strftime('%Y-%m-%d %H:%M:%S')
+                job['logs'].append('批次提前结束，此任务未完成。')
+                try:
+                    folder = ROOT/'reports'/jid
+                    folder.mkdir(parents=True, exist_ok=True)
+                    (folder/'report.json').write_text(json.dumps(job, ensure_ascii=False, indent=2), encoding='utf-8')
+                except OSError:
+                    job['logs'].append('报告保存失败，任务状态已更新。')
             if job.get('status')=='stopped' and not any('批次已全部结束' in line for line in job.get('logs',[])):
                 job['logs'].append('批次已全部结束，测试资源清理完成。')
 
@@ -931,7 +969,12 @@ def stream_case_run(explorer, generation, cfg, log, capture, progress, stopped, 
 
 def run_batch(entries):
     try:
-        cloud_memory.sync(ROOT)
+        try:
+            cloud_memory.sync(ROOT)
+        except (OSError, ValueError):
+            with LOCK:
+                for jid, _ in entries:
+                    JOBS[jid]['logs'].append('共享缓存读取或保存失败，本批次继续执行。')
         _run_batch(entries)
     finally:
         try:
@@ -1044,6 +1087,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == '/api/languages':return self.send_json({'languages':language_tests.LANGUAGES,'source':'App 源码 DataCache.getLanguageList；实际可用语言由云端配置决定'})
         if self.path == '/api/catalog': return self.send_json({'profiles':matrix.catalog(), 'images':matrix.images()})
         if self.path == '/api/devices': return self.send_json(devices())
+        if self.path == '/api/ios-signing': return self.send_json(ios_real_device.signing_options(command))
         if self.path == '/api/jobs':
             import history_retention
             with LOCK:
@@ -1234,6 +1278,7 @@ class Handler(BaseHTTPRequestHandler):
             entries = []
             batch = uuid.uuid4().hex[:12]
             known = {p['id']:p for p in matrix.catalog()}
+            connected_ios = None
             for selection in selections:
                 target = dict(cfg)
                 target.pop('targets',None)
@@ -1252,6 +1297,15 @@ class Handler(BaseHTTPRequestHandler):
                     if selection.get('platform') not in ('Android','iOS') or not selection.get('device'): raise ValueError('请选择有效设备')
                     target.update(platform=selection['platform'],device=selection['device'])
                     label = selection.get('name',selection['device'])
+                    if target['platform'] == 'iOS' and ios_real_device.is_udid(target['device']):
+                        ios_real_device.capabilities(target)
+                        if connected_ios is None:
+                            connected_ios = {d['id'].casefold(): d for d in ios_real_device.discover(command)}
+                        phone = connected_ios.get(target['device'].casefold())
+                        if phone is None:
+                            raise ValueError('所选 iOS 真机当前不可用。请解锁、信任此 Mac，并刷新本机环境。')
+                        target['device'] = phone['id']
+                        label = phone['name']+' · iOS 真机'
                 jid = uuid.uuid4().hex[:12]
                 entries.append((jid,target, label))
             entries=language_tests.expand(entries,cfg.get('languages',{}))

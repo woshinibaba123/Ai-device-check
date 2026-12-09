@@ -8,16 +8,35 @@ from vision_probe import test_image
 class VisualRecoveryTests(unittest.TestCase):
     def check(self,state,visible=False):
         e=Device();e.call=lambda *a:base64.b64encode(test_image()).decode()
-        with patch.object(visual_list.automation,'parse_ui',return_value=[]), patch.object(visual_list.midscene_bridge,'query',return_value={'value':{'state':state,'target_visible':visible}}):
+        with patch.object(visual_list.automation,'parse_ui',return_value=[]), patch.object(visual_list.midscene_bridge,'query',return_value={'value':{'state':state,'target_visible':visible},'model_calls':2}):
             return visual_list.decide(e,'<root/>',{},30)
     def test_list_without_target_scrolls(self):
         self.assertEqual(self.check('equipment_list')['action'],'scroll')
     def test_loading_waits(self):
-        self.assertEqual(self.check('loading')['action'],'wait')
+        result = self.check('loading')
+        self.assertEqual(result['action'], 'wait')
+        self.assertEqual(result['model_calls'], 2)
     def test_target_does_not_trigger_blind_click(self):
         self.assertEqual(self.check('equipment_list',True)['action'],'blocked')
-    def test_guide_does_not_scroll(self):
-        self.assertEqual(self.check('guide')['action'],'blocked')
+    def test_guide_clicks_skip_and_waits_for_fresh_observation(self):
+        with patch.object(visual_list.visual_navigation, 'tap', return_value={'model_calls':1}) as tap:
+            result = self.check('guide')
+        self.assertEqual(result['action'], 'wait')
+        self.assertEqual(result['origin'], 'visual_guide_dismiss')
+        self.assertEqual(result['model_calls'], 3)
+        self.assertEqual(tap.call_args.args[1], '跳过新手引导')
+
+    def test_guide_without_verified_skip_does_not_scroll(self):
+        with patch.object(visual_list.visual_navigation, 'tap', side_effect=ValueError('未找到目标')):
+            with self.assertRaisesRegex(ValueError, '未找到目标'):
+                self.check('guide')
+    def test_privacy_update_uses_dedicated_action_before_scanning(self):
+        with patch.object(visual_list.visual_navigation, 'tap', return_value={'model_calls':1}) as tap:
+            result = self.check('privacy_update')
+        self.assertEqual(result['action'], 'wait')
+        self.assertEqual(result['origin'], 'visual_privacy_update')
+        self.assertEqual(tap.call_args.args[1], '同意隐私政策更新')
+
     def test_unknown_state_rejected(self):
         with self.assertRaises(ValueError):self.check('invented')
 
@@ -107,11 +126,14 @@ class H5HandoffTests(unittest.TestCase):
         with patch.object(op.ai_fastpath,'compile_goal',return_value=plan), \
              patch.object(op,'observe',side_effect=TimeoutError('timeout')) as native, \
              patch.object(op,'observe_webview',side_effect=[RuntimeError('not ready'),ready]) as dom, \
+             patch.object(op.visual_navigation, 'skip_visible_guide', side_effect=ValueError('ADB unavailable')) as guide, \
              patch.object(op.visual_list,'decide',return_value={'action':'entered','origin':'visual_clean_entry','model_calls':2}) as scan, \
              patch.object(op.ai_fastpath,'next_step',return_value={'action':'blocked','origin':'local_path','reason':'测试完成'}), \
              patch.object(op.cancellation.Control,'sleep'):
             result=op.run(e,cfg,ask=lambda *a,**kw:self.fail('Unexpected model'))
         scan.assert_called_once()
+        guide.assert_called_once()
+        self.assertEqual(result['model_calls'], 2)
         self.assertTrue(e.prefer_webview)
         self.assertEqual(dom.call_count,2)
         self.assertEqual(native.call_count,1)

@@ -91,7 +91,7 @@ class ListObservationTests(unittest.TestCase):
         web.perform({'action':'web_observe','by':'css','value':'.card'})
         script=web.js.call_args.args[0]
         for count in (0,2,55):
-            code="const nodes=Array.from({length:"+str(count)+"},(_,i)=>({innerText:'店'+i,textContent:'店'+i,getBoundingClientRect:()=>({width:100,height:50}),querySelector:()=>null,matches:()=>false}));const document={querySelectorAll:s=>s==='.card'?nodes:[]};const getComputedStyle=()=>({display:'block',visibility:'visible'});const fn=new Function('document','getComputedStyle',"+json.dumps('return function(){'+script+'}')+");process.stdout.write(JSON.stringify(fn(document,getComputedStyle).apply(null,['css','.card'])));"
+            code="const nodes=Array.from({length:"+str(count)+"},(_,i)=>({innerText:'店'+i,textContent:'店'+i,getBoundingClientRect:()=>({width:100,height:50}),querySelector:()=>null,matches:()=>false}));const document={querySelectorAll:s=>s==='.card'?nodes:[]};const getComputedStyle=()=>({display:'block',visibility:'visible'});const fn=new Function('document','getComputedStyle','location',"+json.dumps('return function(){'+script+'}')+");process.stdout.write(JSON.stringify(fn(document,getComputedStyle,{hash:'#/stores'}).apply(null,['css','.card'])));"
             result=json.loads(subprocess.check_output(['node','-e',code],text=True))
             self.assertEqual(result['match_count'],count);self.assertEqual(result['has_data'],count>0)
             self.assertEqual(len(result['texts']),min(50,count));self.assertEqual(result['truncated'],count>50)

@@ -23,7 +23,231 @@ class CaseRunRegressions(unittest.TestCase):
         case={'id':'c','sheet':'S','row':1,'title':'Ready','group':'手机 App','priority':'P0','precondition':'','mobile':True,'steps':'Ready','expected':'Ready','plan_text':json.dumps(plan)}
         with patch.object(e,'settled_source',return_value=xml):
             result=case_runner.run(e,{'cases':[case]},{'evidence_policy':'assertions','start_from_current':True},lambda _:None,lambda *a:None,lambda _:None,lambda:False,lambda _:None)
-        self.assertEqual(result[0]['result'],'fail');self.assertEqual(result[0]['status'],'执行受阻')
+        self.assertEqual(result[0]['result'],'blocked');self.assertEqual(result[0]['status'],'执行受阻')
+
+    def test_batch_reopens_app_when_foreground_is_lost(self):
+        from unittest.mock import Mock
+        foreign='<hierarchy><node package="com.other" text="桌面" clickable="true"/></hierarchy>'
+        home='<hierarchy><node package="com.example" text="首页" clickable="true"/><node package="com.example" text="Ready" clickable="true"/></hierarchy>'
+        e=automation.Explorer(lambda *a:None,'s','Android',lambda _:None,lambda *a:None)
+        e.app_package='com.example'
+        def call(method,path,data):
+            if path.endswith('/activate_app'):
+                e.settled_source.side_effect=[foreign,foreign,home,home,home,home]
+        e.call=Mock(side_effect=call);e.settled_source=Mock(return_value=foreign)
+        e.tap=Mock();e.back=Mock()
+        case={'id':'c','sheet':'S','row':1,'title':'Ready','group':'手机 App','priority':'P0','precondition':'','mobile':True,'steps':'Ready','expected':'Ready',
+              'plan_text':json.dumps({'steps':[{'action':'assert','value':'Ready'}]})}
+        rows=case_runner.run(e,{'cases':[case]},{'evidence_policy':'assertions'},lambda _:None,lambda *a:None,lambda _:None,lambda:False,lambda _:None)
+        self.assertEqual(rows[0]['result'],'pass')
+        self.assertEqual([c.args[1].rsplit('/',1)[-1] for c in e.call.call_args_list],['terminate_app','activate_app'])
+        e.back.assert_not_called()
+
+    def test_cold_reopen_waits_for_case_entry_without_pressing_back(self):
+        from unittest.mock import Mock
+        foreign='<hierarchy><node package="com.other" text="桌面" clickable="true"/></hierarchy>'
+        loading='<hierarchy><node package="com.example" text="启动中" clickable="true"/></hierarchy>'
+        entry='<hierarchy><node package="com.example" text="我的" clickable="true"/></hierarchy>'
+        e=automation.Explorer(lambda *a:None,'s','Android',lambda _:None,lambda *a:None)
+        e.app_package='com.example';e.call=Mock();e.tap=Mock();e.back=Mock()
+        e.settled_source=Mock(side_effect=[foreign,loading,loading,entry,entry,entry,entry,entry])
+        plan={'steps':[{'action':'tap','value':'我的'},{'action':'assert','value':'我的'}]}
+        case={'id':'c','sheet':'S','row':1,'title':'入口','group':'手机 App','priority':'P0','precondition':'',
+              'mobile':True,'steps':'点击我的','expected':'显示我的','plan_text':json.dumps(plan)}
+        rows=case_runner.run(e,{'cases':[case]},{'evidence_policy':'assertions'},lambda _:None,lambda *a:None,lambda _:None,lambda:False,lambda _:None)
+        self.assertEqual(rows[0]['result'],'pass')
+        e.back.assert_not_called()
+        self.assertEqual([c.args[0]['label'] for c in e.tap.call_args_list],['我的'])
+
+    def test_native_login_store_picker_uses_case_store_once(self):
+        from unittest.mock import Mock
+        picker=('<hierarchy><node package="com.example" content-desc="切换门店"/>'
+                '<node package="com.example" content-desc="请选择您要登录的门店: "/>'
+                '<node package="com.example" content-desc="503km" clickable="true"/>'
+                '<node package="com.example" content-desc="492KM" clickable="true"/></hierarchy>')
+        home='<hierarchy><node package="com.example" text="我的" clickable="true"/></hierarchy>'
+        e=automation.Explorer(lambda *a:None,'s','Android',lambda _:None,lambda *a:None)
+        e.app_package='com.example';e.tap=Mock();e.back=Mock()
+        e.settled_source=Mock(side_effect=[picker,picker,home,home,home,home,home])
+        plan={'steps':[{'action':'tap','value':'我的'},{'action':'assert','value':'我的'}]}
+        case={'id':'c','sheet':'S','row':1,'title':'入口','group':'手机 App','priority':'P0','precondition':'',
+              'mobile':True,'steps':'点击我的','expected':'显示我的','test_data':'测试门店：492KM',
+              'plan_text':json.dumps(plan)}
+        rows=case_runner.run(e,{'cases':[case]},{'evidence_policy':'assertions'},lambda _:None,lambda *a:None,lambda _:None,lambda:False,lambda _:None)
+        self.assertEqual(rows[0]['result'],'pass')
+        self.assertEqual([c.args[0]['label'] for c in e.tap.call_args_list],['492KM','我的'])
+        e.back.assert_not_called()
+
+    def test_address_form_tap_reuses_previous_settled_tree_only_in_assertion_mode(self):
+        from unittest.mock import Mock
+        import hybrid_webview
+        source=('<hierarchy><node package="com.example" text="首页" clickable="true"/>'
+                '<node package="com.example" class="android.webkit.WebView" text="地址"/></hierarchy>')
+        case={'id':'c','sheet':'S','row':1,'title':'地址','group':'手机 App','priority':'P0','precondition':'',
+              'mobile':True,'steps':'打开地址选择','expected':'输入框显示','plan_text':json.dumps({'steps':[
+                  {'action':'web_assert','by':'css','value':'.store-address-edit'},
+                  {'action':'web_tap','by':'css','value':'.store-address-edit__address-choice'}]})}
+        counts={}
+        for policy in ('assertions','screenshots'):
+            e=automation.Explorer(lambda *a:None,'s','Android',lambda _:None,lambda *a:None)
+            e.app_package='com.example';e.tap=Mock();e.settled_source=Mock(return_value=source)
+            with patch.object(hybrid_webview,'WebView') as factory:
+                web=factory.return_value.__enter__.return_value
+                web.perform.return_value={'matched':True}
+                result=case_runner.run(e,{'cases':[case]},{'evidence_policy':policy},lambda _:None,
+                                       lambda *a:'screenshot.jpg',lambda _:None,lambda:False,lambda _:None)
+                self.assertEqual(result[0]['result'],'pass')
+                self.assertEqual(bool(web.perform.call_args.args[0].get('require_address_editor')),policy=='assertions')
+            counts[policy]=e.settled_source.call_count
+        self.assertEqual(counts['screenshots']-counts['assertions'],1)
+
+    def test_consecutive_h5_input_and_readback_share_a_context(self):
+        from unittest.mock import Mock
+        import hybrid_webview
+        home='<hierarchy><node package="com.example" text="首页" clickable="true"/></hierarchy>'
+        e=automation.Explorer(lambda *a:None,'s','Android',lambda _:None,lambda *a:None)
+        e.app_package='com.example';e.tap=Mock();e.settled_source=Mock(return_value=home)
+        field={'by':'css','value':'input','text':'浦东'}
+        steps=[{'action':'web_input',**field},{'action':'web_assert_input',**field},
+               {'action':'assert','value':'首页'}]
+        case={'id':'c','sheet':'S','row':1,'title':'输入并读回','group':'手机 App','priority':'P0','precondition':'',
+              'mobile':True,'steps':'输入并读回','expected':'输入值一致','plan_text':json.dumps({'steps':steps})}
+        capture=Mock(return_value=None)
+        with patch.object(hybrid_webview,'WebView') as factory:
+            context=factory.return_value
+            web=context.__enter__.return_value
+            web.form_page.return_value='form'
+            web.perform.return_value={'matched':True}
+            rows=case_runner.run(e,{'cases':[case]},{'evidence_policy':'assertions'},lambda _:None,capture,lambda _:None,lambda:False,lambda _:None)
+            context.__enter__.assert_called_once()
+            context.__exit__.assert_called_once()
+            self.assertEqual([call.args[0]['action'] for call in web.perform.call_args_list],['web_input','web_assert_input'])
+        self.assertEqual(rows[0]['result'],'pass')
+        self.assertEqual(capture.call_count,2)
+
+    def test_readonly_snapshot_is_reused_only_when_page_identity_matches(self):
+        from unittest.mock import Mock
+        import hybrid_webview
+        source=('<hierarchy><node package="com.example" text="首页" clickable="true"/>'
+                '<node package="com.example" class="android.webkit.WebView" text="地址"/></hierarchy>')
+        step={'action':'web_assert','by':'css','value':'.store-address-edit'}
+        case={'id':'c','sheet':'S','row':1,'title':'同页断言','group':'手机 App','priority':'P0',
+              'precondition':'','mobile':True,'steps':'检查地址','expected':'显示地址',
+              'plan_text':json.dumps({'steps':[step,step]})}
+        counts={}
+        for next_page in ('form','other'):
+            e=automation.Explorer(lambda *a:None,'s','Android',lambda _:None,lambda *a:None)
+            e.app_package='com.example'
+            e.tap=Mock()
+            e.source=Mock(return_value=source)
+            e.settled_source=Mock(return_value=source)
+            with patch.object(hybrid_webview,'WebView') as factory:
+                web=factory.return_value.__enter__.return_value
+                web.form_page.side_effect=[None,'form',next_page,next_page]
+                web.perform.return_value={'matched':True}
+                rows=case_runner.run(e,{'cases':[case]},{'evidence_policy':'assertions'},lambda _:None,
+                                     lambda *a:None,lambda _:None,lambda:False,lambda _:None)
+                self.assertEqual(rows[0]['result'],'pass',rows[0].get('reason'))
+                self.assertEqual(web.perform.call_count,2)
+            counts[next_page]=e.settled_source.call_count
+        self.assertEqual(counts['other']-counts['form'],1)
+
+    def test_confirmed_empty_store_blocks_next_address_case_without_repeating_search(self):
+        from unittest.mock import Mock
+        import address_case_execution as address
+        import hybrid_webview
+        source='<hierarchy><node package="com.example" text="首页" clickable="true"/></hierarchy>'
+        e=automation.Explorer(lambda *a:None,'s','Android',lambda _:None,lambda *a:None)
+        e.app_package='com.example'
+        e.tap=Mock()
+        e.settled_source=Mock(return_value=source)
+        monitor=e.diagnostics_monitor=Mock()
+        monitor.result={'api_events':[]}
+        monitor.enabled.return_value=False
+        monitor.sample_settled_source.side_effect=lambda read, **_:read()
+        title='验证修改地址后地址与经纬度一并落库'
+        plan=address.execution_plan({'title':title},None)
+        case={'id':'c','sheet':'S','row':1,'title':title,'priority':'P0','precondition':'',
+              'steps':'搜索并修改地址','expected':'地址落库','ready':True,'address_scenario':True,'plan':plan}
+        def perform(step):
+            if step['action']=='web_input':
+                monitor.result['api_events'].append({'method':'POST','url':address.ADDRESS_API,
+                    'params':{'body':{'storeName':step['text']}},'response_body':{'code':610000,'data':{'list':[]}}})
+                return {'matched':True}
+            raise hybrid_webview.DOMTargetMissing('没有门店卡片')
+        with patch.object(case_runner,'preview',return_value={'cases':[case,{**case,'id':'d','row':2}]}), patch.object(hybrid_webview,'WebView') as factory:
+            web=factory.return_value.__enter__.return_value
+            web.perform.side_effect=perform
+            rows=case_runner.run(e,{}, {'evidence_policy':'assertions'},lambda _:None,
+                                 lambda *a:None,lambda _:None,lambda:False,lambda _:None)
+        self.assertEqual([row['result'] for row in rows],['blocked','blocked'])
+        self.assertIn('复用查询结果',rows[1]['reason'])
+        self.assertEqual(sum(call.args[0]['action']=='web_input' for call in web.perform.call_args_list),1)
+
+    def test_only_generated_map_suggestions_are_eligible_for_tap_grouping(self):
+        import address_case_execution as address
+        plan=address.execution_plan({'title':address.MAP_DRAG_TITLE},{'steps':[
+            {'action':'web_input','value':address.SEARCH_FIELD,'text':'测试门店'}]})
+        taps=[s for s in plan['steps'] if s['action']=='web_tap']
+        self.assertEqual([s for s in taps if case_runner.groupable_h5_step(s,True)],
+                         [s for s in taps if 'lp-results' in s.get('value','')])
+        self.assertFalse(any(case_runner.groupable_h5_step(s,False) for s in taps))
+
+    def test_address_cases_use_original_named_stores_and_bounded_writes(self):
+        import address_case_execution as address
+        for title, (store, location) in address.SOURCE_TARGETS.items():
+            with self.subTest(title=title):
+                row={'title':title,'mobile':True,'steps':'选点确认或查看历史','expected':'页面结果',
+                     'ai_pending':'旧计划缺少数据'}
+                plan,reason=case_runner.compile_case(row)
+                self.assertFalse(reason)
+                self.assertTrue(address.starts_at_address_list(plan))
+                self.assertEqual(plan['steps'][2]['text'],store)
+                self.assertEqual(sum(s['action']=='web_save' for s in plan['steps']),bool(location))
+                if location:
+                    self.assertIn(location,[s.get('text') for s in plan['steps']])
+                else:
+                    self.assertEqual(plan['steps'][-1]['value'],'.store-address-page__new-address')
+
+    def test_address_save_variants_keep_scope_and_add_readback(self):
+        import address_case_execution as address
+        from excel_execution_policy import DISTANCE_DIALOG, POLICY, SEARCH_FIELD
+        original={'execution_policy':POLICY,'steps':[{'action':'web_input','by':'css','value':SEARCH_FIELD,'text':'492KM'},
+                                                      {'action':'web_observe','value':'旧计划'}]}
+        for title in (address.FAR_TITLE,address.NO_COORDS_TITLE,address.SUGGESTION_TITLE):
+            with self.subTest(title=title):
+                row={'title':title,'mobile':True,'steps':'点确认更新' if title==address.FAR_TITLE else '点保存地址',
+                     'expected':DISTANCE_DIALOG,'plan_text':json.dumps(original),'ai_incomplete':'缺少保存'}
+                plan,reason=case_runner.compile_case(row)
+                self.assertFalse(reason)
+                self.assertEqual(plan['steps'][-2]['action'],'web_save')
+                self.assertEqual(plan['steps'][-1]['action'],'web_observe')
+                self.assertIn('492KM',plan['steps'][-1]['value'])
+                if title==address.FAR_TITLE:
+                    self.assertEqual(plan['steps'][-3]['required'],True)
+                    self.assertIn('苏州市工业园区苏州中心',[s.get('text') for s in plan['steps']])
+
+    def test_empty_store_classification_requires_latest_matching_success(self):
+        import address_case_execution as address
+        event={'method':'POST','url':address.ADDRESS_API,'failed':False,'params':{'body':{'storeName':'Tokyo Store'}},
+               'response_body':{'code':610000,'data':{'list':[]}}}
+        self.assertTrue(address.store_query_was_empty([event],'Tokyo Store'))
+        self.assertFalse(address.store_query_was_empty([event],'492KM'))
+        self.assertFalse(address.store_query_was_empty([event,{**event,'failed':True}],'Tokyo Store'))
+
+    def test_address_cancel_requires_dialog_and_never_saves(self):
+        import address_case_execution as address
+        from excel_execution_policy import POLICY, SEARCH_FIELD
+        plan={'execution_policy':POLICY,'steps':[{'action':'web_input','by':'css','value':SEARCH_FIELD,'text':'测试门店'},
+                                                  {'action':'web_observe','value':'计划观察'}]}
+        row={'title':address.CANCEL_TITLE,'mobile':True,'steps':'弹窗点取消','expected':'页面结果',
+             'plan_text':json.dumps(plan),'ai_incomplete':'旧计划不完整'}
+        plan,reason=case_runner.compile_case(row)
+        self.assertFalse(reason)
+        self.assertFalse(any(s['action']=='web_save' for s in plan['steps']))
+        dialog=next(s for s in plan['steps'] if s['action']=='web_address_confirm')
+        self.assertEqual(dialog['distance_choice'],'cancel')
+        self.assertTrue(dialog['required'])
 
     def test_webview_business_cancel_and_modal_barrier_are_not_auto_closed(self):
         for label in ('Dismiss','取消','Cancel'):
@@ -41,13 +265,19 @@ class CaseRunRegressions(unittest.TestCase):
     def test_parsed_suite_exports_all_rows_and_honest_results(self):
         cases=[{'id':str(i),'title':'用例'+str(i),'priority':'P0','steps':'填写地址','expected':'保存成功','precondition':'测试账号'} for i in range(3)]
         book={'ai':True,'content':json.dumps({'cases':cases}).encode(),'cases':cases,'sheets':[]}
-        results=[{'id':'0','result':'review','status':'已记录，继续下一用例','reason':'定位权限阻塞','steps':[]},{'id':'1','result':'skip','status':'已跳过','reason':'缺少数据库'}]
+        results=[{'id':'0','result':'review','status':'已记录，继续下一用例','reason':'定位权限阻塞','steps':[]},{'id':'1','result':'pass','status':'流程执行成功，有待复核项','reason':'已走完计划步骤',
+                  'steps':[{'number':1,'action':'web_drag','status':'pass'},
+                           {'number':2,'action':'web_observe','status':'review','review_reason':'核对落点坐标'}],
+                  'review_items':[{'number':2,'target':'地图地址','reason':'核对落点坐标'}]}]
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)/'results.xlsx';case_workbook.export_results(book,results,p)
             with zipfile.ZipFile(p) as z:
                 self.assertIsNone(z.testzip());root=ET.fromstring(z.read('xl/worksheets/sheet1.xml'))
                 vals={c.get('r'):''.join(c.itertext()) for c in root.findall('.//m:c',case_workbook.NS)}
-                self.assertEqual(vals['H5'],'待复核');self.assertEqual(vals['H6'],'跳过');self.assertEqual(vals['H7'],'未执行');self.assertIn('定位权限',vals['J5'])
-                self.assertEqual(vals['K5'],'0');self.assertEqual(root.find('m:autoFilter',case_workbook.NS).get('ref'),'A4:L7')
+                self.assertEqual(vals['H5'],'待复核');self.assertEqual(vals['H6'],'通过');self.assertEqual(vals['H7'],'未执行');self.assertIn('定位权限',vals['J5'])
+                self.assertIn('1 · OK · web_drag',vals['M6'])
+                self.assertIn('2 · 待复核 · web_observe',vals['M6'])
+                self.assertEqual(vals['N6'],'2 · 地图地址 · 核对落点坐标')
+                self.assertEqual(vals['K5'],'0');self.assertEqual(root.find('m:autoFilter',case_workbook.NS).get('ref'),'A4:N7')
 
 if __name__=='__main__':unittest.main()

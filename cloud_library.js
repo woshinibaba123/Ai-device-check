@@ -11,16 +11,25 @@
   const note=document.createElement('p');note.setAttribute('role','status');
   const buttons=document.createElement('div');buttons.style.cssText='display:flex;gap:8px;flex-wrap:wrap';panel.append(buttons,note);
   const history=document.createElement('select');history.setAttribute('aria-label','云端历史版本');panel.append(history);
+  const toast=document.createElement('div');toast.className='cloud-success-toast';
+  toast.setAttribute('role','status');toast.setAttribute('aria-atomic','true');
+  document.body.append(toast);
+  let toastTimer;
+  function showSuccess(message){
+    clearTimeout(toastTimer);
+    toast.textContent=message;
+    toastTimer=setTimeout(()=>{toast.textContent='';},4500);
+  }
   const at=document.getElementById('parsedCaseLibrary');if(at)at.before(panel);else document.body.append(panel);
   let state={},busy=false,dirty=false,displayedLibraryVersion=null;const dirtyDrafts=new Set();
   for(const id of ['cleanRobotDraft','callTaskDraft'])document.getElementById(id)?.addEventListener('input',()=>dirtyDrafts.add(id));
   panel.addEventListener('input',()=>{dirty=true;});
   async function api(path='',body){const r=await fetch('/api/cloud-library'+path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const data=await r.json();if(!r.ok)throw Error(data.error||'云端请求失败');return data;}
   function statusText(){if(!state.read_configured)return '尚未配置云端访问令牌，本机脚本和用例仍可使用。';const m=state.memory_sync||{};return '本机已同步版本：'+state.version+(state.last_sync?' · '+state.last_sync:'')+(state.last_error?' · '+state.last_error:'')+(state.conflicts?.length?' · '+state.conflicts.length+' 项本地修改已保留':'')+(m.last_sync?' · 知识与缓存同步：'+m.last_sync:'')+(m.pending?' · 待上传 '+m.pending+' 条':'')+(m.last_error?' · 知识与缓存：'+m.last_error:'');}
-  async function reload(){state=await api();fields.url.value=state.url;fields.target_robot.value=state.target_robot||'';auto.checked=state.auto_sync;publish.disabled=!state.can_publish;rollback.disabled=!state.can_publish;fields.read_token.placeholder=state.read_configured?'已配置（不显示），留空保留':'填写只读令牌';fields.write_token.placeholder=state.can_publish?'已配置（不显示），留空保留':'普通使用者无需填写';note.textContent=statusText();}
-  async function action(fn){if(busy)return;busy=true;for(const b of buttons.children)b.disabled=true;try{await window.flushParsedCases?.();await fn();}catch(e){note.textContent=e.message;}finally{busy=false;publish.disabled=!state.can_publish;rollback.disabled=!state.can_publish;for(const b of buttons.children)if(b!==publish&&b!==rollback)b.disabled=false;}}
-  function button(label,fn){const b=document.createElement('button');b.type='button';b.className='secondary';b.textContent=label;b.onclick=()=>action(fn);buttons.append(b);return b;}
-  const save=button('保存连接配置',async()=>{await api('/config',{url:fields.url.value,read_token:fields.read_token.value,write_token:fields.write_token.value,target_robot:fields.target_robot.value,auto_sync:auto.checked});fields.read_token.value='';fields.write_token.value='';dirty=false;await reload();note.textContent='已保存到本机。'+statusText();});
+  async function reload(){state=await api();fields.url.value=state.url;fields.target_robot.value=state.target_robot||'';auto.checked=state.auto_sync;publish.disabled=!state.can_publish||Boolean(state.conflicts?.length);rollback.disabled=!state.can_publish;fields.read_token.placeholder=state.read_configured?'已配置（不显示），留空保留':'填写只读令牌';fields.write_token.placeholder=state.can_publish?'已配置（不显示），留空保留':'普通使用者无需填写';note.textContent=statusText();}
+  async function action(fn,manual=false){if(busy)return;busy=true;if(manual){clearTimeout(toastTimer);toast.textContent='';}for(const b of buttons.children)b.disabled=true;try{await window.flushParsedCases?.();const message=await fn();if(manual&&message)showSuccess(message);}catch(e){note.textContent=e.message;}finally{busy=false;publish.disabled=!state.can_publish||Boolean(state.conflicts?.length);rollback.disabled=!state.can_publish;for(const b of buttons.children)if(b!==publish&&b!==rollback)b.disabled=false;}}
+  function button(label,fn){const b=document.createElement('button');b.type='button';b.className='secondary';b.textContent=label;b.onclick=()=>action(fn,true);buttons.append(b);return b;}
+  const save=button('保存连接配置',async()=>{await api('/config',{url:fields.url.value,read_token:fields.read_token.value,write_token:fields.write_token.value,target_robot:fields.target_robot.value,auto_sync:auto.checked});fields.read_token.value='';fields.write_token.value='';dirty=false;await reload();note.textContent='已保存到本机。'+statusText();return '连接配置已保存';});
   async function refreshLibraries(){
     await window.refreshParsedLibrary?.();
     const flows=await (await fetch('/api/preset-flows')).json();
@@ -38,14 +47,19 @@
       field.value=value;try{localStorage.setItem('devicecheck-cloud-draft:'+id,value);}catch{}
     }
   }
-  async function sync(resolve=false){const r=await api('/sync',{resolve_conflicts:resolve});await reload();note.textContent='已同步云端版本 '+r.version+'。'+(r.conflicts?.length?'有 '+r.conflicts.length+' 项冲突，本机修改未覆盖。':'');if(resolve||r.updated||displayedLibraryVersion!==state.url+':'+r.version){await refreshLibraries();displayedLibraryVersion=state.url+':'+r.version;}}
+  async function sync(resolve=false){const hadConflicts=Boolean(state.conflicts?.length);const r=await api('/sync',{resolve_conflicts:resolve});await reload();note.textContent='已同步云端版本 '+r.version+'。'+(r.conflicts?.length?'有 '+r.conflicts.length+' 项冲突，本机修改未覆盖。':'');if(resolve||r.updated||displayedLibraryVersion!==state.url+':'+r.version){await refreshLibraries();displayedLibraryVersion=state.url+':'+r.version;}
+    if(r.conflicts?.length)return;
+    if(!r.version)return '检查完成，云端暂无已发布版本';
+    if(resolve&&hadConflicts)return '冲突已处理，已同步云端版本 '+r.version;
+    return '已同步云端版本 '+r.version;
+  }
   button('检查更新并同步',()=>sync());
-  button('备份本机冲突并采用云端',async()=>{if(!confirm('将先备份本机内容，再用云端版本替换冲突条目。继续？'))return;await sync(true);});
-  const publish=button('发布当前脚本和用例',async()=>{const quick_scripts={};for(const id of ['cleanRobotDraft','callTaskDraft']){const f=document.getElementById(id);if(f)quick_scripts[id]=f.value;}const r=await api('/publish',{quick_scripts,note:'工具界面发布'});dirtyDrafts.clear();for(const [id,value] of Object.entries(quick_scripts))try{localStorage.setItem('devicecheck-cloud-draft:'+id,value);}catch{}await reload();await refreshLibraries();note.textContent='已发布版本 '+r.version+'：'+r.presets+' 个流程，'+r.suites+' 个用例组。其他客户端下次同步后可用。';});
-  button('查看历史版本',async()=>{const releases=await api('/history');history.replaceChildren();for(const r of releases)history.add(new Option('版本 '+r.version+' · '+r.published_at+' · '+r.note,r.version));if(!releases.length)note.textContent='云端尚未发布版本';});
-  const rollback=button('回滚至所选历史版本',async()=>{if(!history.value)throw Error('请先加载并选择历史版本');if(!confirm('回滚会发布一个新版本，并备份本机内容后同步。继续？'))return;const r=await api('/rollback',{version:Number(history.value)});await reload();await refreshLibraries();note.textContent='已恢复历史内容，新版本为 '+r.version;});
+  button('备份本机冲突并采用云端',async()=>{if(!confirm('将先备份本机内容，再用云端版本替换冲突条目。继续？'))return;return sync(true);});
+  const publish=button('发布当前脚本和用例',async()=>{const quick_scripts={};for(const id of ['cleanRobotDraft','callTaskDraft']){const f=document.getElementById(id);if(f)quick_scripts[id]=f.value;}const r=await api('/publish',{quick_scripts,note:'工具界面发布'});dirtyDrafts.clear();for(const [id,value] of Object.entries(quick_scripts))try{localStorage.setItem('devicecheck-cloud-draft:'+id,value);}catch{}await reload();await refreshLibraries();note.textContent='已发布版本 '+r.version+'：'+r.presets+' 个流程，'+r.suites+' 个用例组。其他客户端下次同步后可用。';return '发布成功，云端版本 '+r.version;});
+  button('查看历史版本',async()=>{const releases=await api('/history');history.replaceChildren();for(const r of releases)history.add(new Option('版本 '+r.version+' · '+r.published_at+' · '+r.note,r.version));if(!releases.length)note.textContent='云端尚未发布版本';return releases.length?'已加载 '+releases.length+' 个历史版本':'查询完成，暂无历史版本';});
+  const rollback=button('回滚至所选历史版本',async()=>{if(!history.value)throw Error('请先加载并选择历史版本');if(!confirm('回滚会发布一个新版本，并备份本机内容后同步。继续？'))return;const r=await api('/rollback',{version:Number(history.value)});await reload();await refreshLibraries();note.textContent='已恢复历史内容，新版本为 '+r.version;return '回滚成功，当前云端版本 '+r.version;});
   publish.disabled=true;rollback.disabled=true;
-  button('清除本机访问令牌',async()=>{await api('/config',{url:state.url,clear_read_token:true,clear_write_token:true});fields.read_token.value='';fields.write_token.value='';dirty=false;await reload();});
+  button('清除本机访问令牌',async()=>{await api('/config',{url:state.url,clear_read_token:true,clear_write_token:true});fields.read_token.value='';fields.write_token.value='';dirty=false;await reload();return '本机保存的访问令牌已清除';});
   async function check(){if(busy||dirty||panel.contains(document.activeElement)||document.getElementById('parsedCaseLibrary')?.contains(document.activeElement))return;await reload();if(state.auto_sync&&state.read_configured)await action(()=>sync());}
   reload().then(()=>setTimeout(()=>check().catch(e=>{note.textContent=e.message;}),1000)).catch(e=>{note.textContent=e.message;});
   setInterval(()=>check().catch(e=>{note.textContent=e.message;}),300000);

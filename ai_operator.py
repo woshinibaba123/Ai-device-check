@@ -718,6 +718,10 @@ def run(e, config, progress=lambda result: None, ask=None, clock=time.monotonic,
     progress(result)
     seen = set()
     guide_taps = {}
+    h5_guide_clicked = False
+    h5_guide_probe = None
+    h5_guide_frame_changes = 0
+    stale_decisions = 0
     previous = None
     repeated = 0
     wait_state = None
@@ -962,12 +966,12 @@ def run(e, config, progress=lambda result: None, ask=None, clock=time.monotonic,
                         result['termination_detail']='设备列表视觉查找已达到上限，未点击未核实设备。'
                         break
                     visual_rounds+=1
-                    result['model_calls']+=1
                     try:
                         scan_cfg=dict(cfg)
                         mac=re.search(r'(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}',cfg['goal'])
                         if not scan_cfg.get('target_robot') and mac:scan_cfg['target_robot']=mac.group()
                         scan=visual_list.decide(e,'',scan_cfg,min(60,max(1,remaining)))
+                        result['model_calls'] += scan.get('model_calls', 0)
                         if scan['action']=='scroll' and scan.get('image_hash')==last_visual_hash:
                             raise ValueError('设备列表滚动后画面未变化，停止查找。')
                         last_visual_hash=scan.get('image_hash')
@@ -981,7 +985,6 @@ def run(e, config, progress=lambda result: None, ask=None, clock=time.monotonic,
                             clean_scan_count+=1
                             e.log('已核对门店设备列表，使用 ADB 下滑查找目标机器人（'+str(clean_scan_count)+'/8）。')
                         elif scan['action']=='entered':
-                            result['model_calls'] += scan.get('model_calls', 0)
                             clean_card_opened=True
                             e.prefer_webview=True
                             robot_detail_pending=True
@@ -1096,6 +1099,42 @@ def run(e, config, progress=lambda result: None, ask=None, clock=time.monotonic,
                 control.sleep(.8)
                 continue
         cached_page = None
+        guide_route = evidence.get('route', '')
+        if (getattr(e, 'prefer_webview', False) and e.platform == 'Android'
+                and getattr(e, 'device_id', '')
+                and (h5_guide_clicked or h5_guide_probe is None
+                     or h5_guide_probe[0] != guide_route
+                     or round_started - h5_guide_probe[1] >= 2)):
+            try:
+                skipped = measured('guide_dismiss_ms', lambda: visual_navigation.skip_visible_guide(
+                    e, cfg, already_clicked=h5_guide_clicked))
+            except visual_navigation.FrameChanged as error:
+                h5_guide_frame_changes += 1
+                if h5_guide_clicked or h5_guide_frame_changes >= 3:
+                    result['termination'] = 'h5_guide_blocked'
+                    result['termination_detail'] = str(error)
+                    break
+                continue
+            except ValueError as error:
+                if h5_guide_clicked or isinstance(error, visual_navigation.GuideTapUnconfirmed):
+                    result['termination'] = 'h5_guide_blocked'
+                    result['termination_detail'] = str(error)
+                    break
+                skipped = None
+                e.log('暂时无法通过 ADB 核对 H5 引导，继续使用当前 DOM。')
+            h5_guide_probe = (guide_route, time.monotonic())
+            h5_guide_frame_changes = 0
+            h5_guide_clicked = skipped is not None
+            if h5_guide_clicked:
+                stale_decisions = 0
+                pending.clear()
+                result['steps'].append({'round': index+1, 'route': evidence.get('route', ''),
+                                        'action': 'tap', 'label': '跳过', 'origin': 'guide_dismiss',
+                                        'result': 'executed'})
+                e.log('已点击 H5 引导的跳过按钮，重新观察当前页面。')
+                progress(result)
+                control.sleep(.8)
+                continue
         # 遮挡类浮层（系统权限、新手引导、跳过+下一步引导）先即时关闭再决策；
         # 任何页面出现都处理，避免 AI 在引导页空转或决策超时。同一浮层最多连点 2 次，
         # 仍关不掉就交给正常决策流程，防止死循环。
@@ -1276,7 +1315,6 @@ def run(e, config, progress=lambda result: None, ask=None, clock=time.monotonic,
             elif visual_rounds >= 4 or clean_scan_count >= 8:
                 decision = {'action':'blocked','origin':'visual_store_review','reason':'门店页面持续不可读，已达到视觉恢复上限，请检查设备页面。'}
             else:
-                result['model_calls'] += 1
                 visual_rounds += 1
                 e.log('门店控件树仍为空，调用 Midscene 视觉确认加载状态和设备列表。')
                 progress(result)
@@ -1285,6 +1323,7 @@ def run(e, config, progress=lambda result: None, ask=None, clock=time.monotonic,
                 except ValueError:
                     decision = {'action':'blocked','origin':'visual_store_review','reason':'视觉调用失败或页面不适合分享，未盲目滚动。'}
                 control.check()
+                result['model_calls'] += decision.get('model_calls', 0)
                 digest = decision.get('image_hash')
                 if decision['action'] == 'scroll' and digest == last_visual_hash:
                     decision = {'action':'blocked','origin':'visual_store_review','reason':'视觉截图在滚动后未变化，停止继续查找。'}
@@ -1434,8 +1473,15 @@ def run(e, config, progress=lambda result: None, ask=None, clock=time.monotonic,
         if new_fingerprint != fingerprint:
             pending.clear()
             result['steps'].append({'elapsed_ms':round((time.monotonic()-round_started)*1000,1), 'round': index + 1, 'action': action, 'result': 'page_changed_not_executed'})
+            stale_decisions += 1
+            if stale_decisions >= 3:
+                result['termination'] = 'page_revalidation_stalled'
+                result['termination_detail'] = '连续三轮点击前复核发现页面变化，旧操作均未执行，保留现场待复核。'
+                e.log(result['termination_detail'])
+                break
             progress(result)
             continue
+        stale_decisions = 0
         # DOM selectors, diagnostic text and target ids can change without progress.
         # Count waiting against the visible business state instead of raw targets.
         state=(fresh.get('route',''),tuple((c.get('text',''),c.get('editable',False)) for c in fresh.get('controls',[])))

@@ -356,3 +356,13 @@ Excel 生成和 AI 计划页面增加“AI 调用实况”，显示最近 20 次
 工作台“已解析用例”上方的“云端脚本与用例库”支持配置服务地址、只读/发布令牌及本机门店、设备参数。维护者主动发布版本，其他客户端启动或每五分钟检查更新。同步不运行测试，不上传本机账号密码、设备连接配置和运行报告；已保存的本机修改默认保留并提示冲突。历史版本可回滚，同步前有本机备份。
 
 普通安装用户只需配置一次只读访问；企业统一安装也可以通过环境变量预置只读连接。新增执行能力仍需更新工具版本。部署服务、令牌角色、持久化存储和接口协议见 [共享库部署说明](deploy/cloud-library/README.md)。运行 `python3 scripts/package_cloud_library.py` 可生成不含本机数据和令牌的服务器部署包。
+
+## iPhone / iPad 真机测试（已安装 App）
+
+1. 在 Mac 上安装并完成 Xcode 初始化，使用已有的 Appium XCUITest 环境。通过 USB 接入测试设备，解锁并信任 Mac，按设备系统要求开启开发者模式。在 Xcode 的 Devices and Simulators 中确认设备可用。
+2. 在设备上预先安装被测 App，记录它的 Bundle ID。在巡测的「选择设备」点击「刷新本机环境」，从「本机设备（含 iPhone 真机与模拟器）」勾选标有「iOS 真机」的设备。
+3. 在「配置测试 → 修改配置 → 应用配置」填写被测 App 的 Bundle ID，使用已安装应用方式。清空安装包字段，并关闭「重新编译并安装」。
+4. 展开「iOS 真机签名」，点击「检测本机签名」查看可用配置。也可手动填写 Apple Developer Team ID 和用于构建 WebDriverAgent 的 Bundle ID（例如 `com.example.WebDriverAgentRunner`）。这个值与被测 App 的 Bundle ID 分开填写，使用 WDA 的基础标识，无需追加测试运行器后缀。Xcode 需有该团队的 Apple Development 签名及适用于设备的描述文件。也可由服务启动环境提供 `DEVICECHECK_IOS_TEAM_ID` 与 `DEVICECHECK_IOS_WDA_BUNDLE_ID`。
+5. 先选一条只读用例，启动测试后查看「进度与报告」。如果 WebDriverAgent 起不来，从任务中的驱动错误排查 Xcode 签名、设备信任与系统兼容性。签名准备可参考 [Appium 真机配置](https://appium.github.io/appium-xcuitest-driver/v10/getting-started/provisioning-profile/auto-config/)。
+
+真机模式运行设备现有应用并保留应用数据，测试动作仍可能改变业务状态。iOS 源码构建和原始安装包路径仍用于模拟器。真机已安装包通过原生控件和实际可读的 WebView 验证，源码路由与接口观察不适用。

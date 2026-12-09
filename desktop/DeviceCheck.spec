@@ -1,10 +1,17 @@
 # Build on the target OS; do not bundle SDKs, credentials, source clones or reports.
+import os
 from pathlib import Path
 import sys
 from PyInstaller.utils.hooks import collect_data_files
 base=Path(SPECPATH).parent
 assets=[(str(base/name),'.') for name in ('index.html','parsed_cases.js','cloud_library.js','cloud-defaults.json','catalog.json','model_credit_reference.json')]
 assets.append((str(base/'presets'),'presets'))
+assets.append((str(base/'adapters'),'adapters'))
+assets.extend((str(base/name), '.') for name in (
+    'profile_menu_labels.json', 'home_entry_labels.json', 'h5_diagnostics.js'
+))
+if cloud_defaults := os.environ.get('DEVICECHECK_BUILD_CLOUD_DEFAULTS'):
+    assets.append((cloud_defaults, '.'))
 assets+=collect_data_files('webview')
 a=Analysis([str(base/'desktop_main.py')],pathex=[str(base)],datas=assets,
     hiddenimports=['webview','pdf_report','windows_credentials','desktop.setup_runtime'],

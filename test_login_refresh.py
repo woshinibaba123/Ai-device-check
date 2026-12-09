@@ -56,10 +56,18 @@ class SharedSessionGateTests(unittest.TestCase):
   def recover(*args):
    calls.append(e.source());return {'status':'confirmed'}
   with patch('login_flow.recover_saved_session',side_effect=recover):
-   login_flow.install_session_recovery(e,{},Mock())
+   login_flow.install_session_recovery(e,{'account':'original'},Mock())
    for _ in range(2):e.recover_login()
    with self.assertRaises(LoginBlocked):e.recover_login()
   self.assertEqual(calls,[VERIFY,VERIFY])
+ def test_missing_account_stops_recovery_without_spending_attempts(self):
+  e=Mock();e.app_package='';e.source=Mock(return_value=VERIFY)
+  with patch('login_flow.recover_saved_session') as recover:
+   login_flow.install_session_recovery(e,{},Mock())
+   with self.assertRaisesRegex(LoginBlocked,'缺少原测试账号'):e.source()
+   with self.assertRaisesRegex(LoginBlocked,'缺少原测试账号'):e.recover_login()
+  recover.assert_not_called()
+  self.assertIn('缺少原测试账号',e.login_recovery_terminal)
  def test_foreign_login_and_password_settings_are_not_login_surfaces(self):
   self.assertFalse(login_flow.is_login_page([{'package':'other','label':'登录','editable':True}],'tested'))
   self.assertFalse(login_flow.is_login_page([{'label':'重置密码','editable':True}]))

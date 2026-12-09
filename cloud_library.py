@@ -5,6 +5,7 @@ import json
 import os
 import re
 import threading
+import traceback
 import time
 import urllib.error
 import urllib.parse
@@ -173,7 +174,10 @@ def checked_release(release):
 def publish(root,quick_scripts=None,note=''):
     import parsed_cases
     with LOCK,parsed_cases.LOCK:
-        data=build_snapshot(root,quick_scripts);s=state(root)
+        s=state(root)
+        if s.get('conflicts'):
+            raise ValueError('请先处理本机与云端的同步冲突，再发布用例和脚本')
+        data=build_snapshot(root,quick_scripts)
         remote=checked_release(request(root,'/v1/library'))
         if remote['version']!=s.get('version',0):raise ValueError('请先同步云端版本，再发布本机修改')
         release=checked_release(request(root,'/v1/releases',{'base_version':remote['version'],'data':data,'note':note},True))
@@ -284,6 +288,7 @@ def auto_sync(root,busy=lambda:False):
                 cfg=config(root)
                 if cfg.get('url') and cfg.get('auto_sync') and (cfg.get('read_token') or cfg.get('write_token')) and not busy():pull(root)
             except Exception as e:
+                traceback.print_exc()
                 with LOCK:
                     s=state(root);s['last_error']=str(e);write(folder(root)/'state.json',s)
             time.sleep(300)

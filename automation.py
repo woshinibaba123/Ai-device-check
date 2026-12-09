@@ -7,6 +7,7 @@ import language_tests
 import json
 import re
 import time
+import runtime_metrics
 import xml.etree.ElementTree as ET
 
 ELEMENT = 'element-6066-11e4-a52e-4f735466cecf'
@@ -213,24 +214,48 @@ class Explorer:
                 self.log('页面跳转：%s → %s（页面打开耗时 %.1f 秒）'%(prev[0],route,now-prev[1]))
         return source
 
+    @runtime_metrics.timed('settled_source')
     def settled_source(self, timeout=15):
         """Wait through transient loading states before recording or navigating."""
-        deadline=time.monotonic()+timeout
-        previous=None;stable=0
-        source=self.source()
-        while not self.stopped():
-            nodes=parse_ui(source)
-            loading=any('ProgressBar' in n['kind'] or 'ActivityIndicator' in n['kind'] or re.fullmatch(r'loading[. …]*|加载中[. …]*',n['label'],re.I) for n in nodes)
-            interactive=page_ready(nodes)
-            current=signature(nodes)
-            stable=stable+1 if current==previous else 0
-            if not loading and interactive and stable>=2:return self._note_route(source)
-            if time.monotonic()>=deadline:
-                if loading or not interactive:self.log('页面等待超过 %.0f 秒仍未稳定，可能卡住或加载异常。'%timeout)
-                return self._note_route(source)
-            previous=current
-            time.sleep(.5);source=self.source()
-        return self._note_route(source)
+        reads=0
+        reason='error'
+
+        def read():
+            nonlocal reads
+            reads+=1
+            return self.source()
+
+        try:
+            deadline=time.monotonic()+timeout
+            previous=None;stable=0
+            readonly=runtime_metrics.settled_source_readonly.get()
+            source=read()
+            while not self.stopped():
+                nodes=parse_ui(source)
+                loading=any('ProgressBar' in n['kind'] or 'ActivityIndicator' in n['kind'] or re.fullmatch(r'loading[. …]*|加载中[. …]*',n['label'],re.I) for n in nodes)
+                interactive=page_ready(nodes)
+                current=signature(nodes)
+                stable=stable+1 if current==previous else 0
+                fast=(readonly and any('WebView' in n['kind'] for n in nodes)
+                      and not any(n['secure'] for n in nodes) and not popup_handler.modal_present(nodes)
+                      and not popup_handler.close_target(nodes)[0]
+                      and not popup_handler.permission_target(nodes,False)[0])
+                if not loading and interactive and stable>=(1 if fast else 2):
+                    reason="stable"
+                    return self._note_route(source)
+                if time.monotonic()>=deadline:
+                    reason="timeout"
+                    if loading or not interactive:self.log('页面等待超过 %.0f 秒仍未稳定，可能卡住或加载异常。'%timeout)
+                    return self._note_route(source)
+                previous=current
+                time.sleep(.5);source=read()
+            reason="stopped"
+            return self._note_route(source)
+        finally:
+            recorder=runtime_metrics.recorder.get()
+            if recorder is not None:
+                recorder.emit('settled_source',reads=reads,exit_reason=reason,
+                              call_reason=runtime_metrics.settled_source_reason.get())
 
     def find(self, selector):
         by=selector.get('by','accessibility id');value=selector.get('value','').strip()

@@ -8,27 +8,125 @@ RULES='''本轮按用户指定的观察规则执行，优先于原Excel中的账
 2. 同一目标匹配多个相同元素时，按页面顺序选第一个；不为重复匹配标记受阻。
 3. 搜索原文提供具体内容则使用原文；没有提供时生成普通随机搜索词。按实际源码触发搜索，不虚构搜索按钮。清空搜索框仍使用空字符串。
 4. 搜索有结果或无结果均只记录实际结果；权限相关只到指定页面记录按钮/入口存在或不存在。不存在时不强行点击，结束本条并继续下一用例。
-5. 不要求固定卡片数量或指定账号绑定关系才能继续。保留原始预期供对照，结果标为观察记录，不能声称原始账号权限或预期通过。
+5. 不要求固定卡片数量或指定账号绑定关系才能继续。保留原始预期供对照。流程执行结果和需要复核的业务检查分别记录。
 6. 页面定位、输入和提交动作仍须有依据；提交、保存不能凭成功提示推断已执行。'''
 
 
+def search_text(action):
+    match=re.search(r'(?:输入|填写)\s*[：:“「"\x27]*\s*(.+?)(?=点击搜索|点搜索|点击查询|后(?:点|点击)|[；。\n]|$)',action)
+    if match:return match[1].strip(' \t，,：“”「」"\x27')
+    if re.search(r'清空|清除',action) and not re.search(r'输入|填写',action):return ''
+    return None
+
+
 def search_operations(step,operations):
-    """Bind missing search data locally; do not invent values for other fields."""
+    """Bind missing search data locally; never replace supplied keywords."""
     action=step.get('action','')
     if not re.search(r'搜索|查询',action):return operations
-    match=re.search(r'(?:输入|填写)\s*[：:“「\"\']*\s*(.+?)(?=点击搜索|点搜索|点击查询|后(?:点|点击)|[；。\n]|$)',action)
-    literal=match[1].strip(' \t，,：“”「」\"\'') if match else None
+    literal=search_text(action)
     if len([op for op in operations if isinstance(op,dict) and op.get('action') in ('input','web_input')])>1 and re.search(r'、|依次|分别',action):literal=None
-    clear=bool(re.search(r'清空|清除',action)) and not re.search(r'输入|填写',action)
+    inputs={}
     out=[]
     for op in operations:
         item=dict(op) if isinstance(op,dict) else op
         if isinstance(item,dict) and item.get('action') in ('input','web_input'):
             if literal is not None:item['text']=literal
-            elif clear:item['text']=''
             elif not item.get('text'):item['text']='qa_search_'+uuid.uuid4().hex[:8]
+            key=(item['action'],item.get('by','text' if item['action']=='web_input' else 'label'),item.get('value'))
+            if literal is not None and key in inputs:continue
+            inputs[key]=item['text']
+        elif isinstance(item,dict) and item.get('action') in ('assert_input','web_assert_input'):
+            action_key='web_input' if item['action']=='web_assert_input' else 'input'
+            key=(action_key,item.get('by','text' if action_key=='web_input' else 'label'),item.get('value'))
+            if literal is not None and key in inputs:item['text']=inputs[key]
+        elif not isinstance(item,dict) or item.get('action') not in ('assert','web_assert','web_observe','record'):
+            inputs.clear()
         out.append(item)
     return out
+
+
+SEARCH_FIELD='input[type="search"]'
+SEARCH_READS={'web_assert','web_assert_input','web_observe','record'}
+ADDRESS_LIST_NAV=(('tap','我的'),('tap','门店地址管理'))
+
+
+def address_list_steps(case):
+    """Identify plans that only navigate to and inspect/search the address list."""
+    plan=case.get('plan') or {}
+    steps=plan.get('steps',[])
+    if (plan.get('execution_policy')!=POLICY or plan.get('requires') or case.get('partial_reason')
+            or re.search(r'角色|权限|管理员',case['title'])
+            or tuple((s['action'],s.get('value')) for s in steps[:2])!=ADDRESS_LIST_NAV
+            or any(s.get('by','label')!='label' for s in steps[:2])):
+        return []
+    tail=steps[2:]
+    return tail if all(s['action'] in SEARCH_READS or
+                       (s['action']=='web_input' and s.get('by')=='css' and s['value']==SEARCH_FIELD)
+                       for s in tail) else []
+
+
+def repair_saved_search(plan, original):
+    """Repair cached explicit search sequences when each sample maps unambiguously."""
+    if plan.get('execution_policy')!=POLICY:return plan
+    lines=[line.strip() for line in re.split(r'\n|【\d+】',original) if line.strip()]
+    if not lines or not all(re.search(r'搜索框|点击搜索|点搜索|点击查询',line) for line in lines):return plan
+    keywords=[search_text(line) for line in lines]
+    if None in keywords or len(set(keywords))!=len(keywords):return plan
+    steps=plan['steps']
+    first=next((i for i,s in enumerate(steps) if s['action']=='web_input'),len(steps))
+    groups=[]
+    for step in steps[first:]:
+        if step['action']=='web_input':
+            if step.get('by')!='css' or step['value']!=SEARCH_FIELD:return plan
+            if not groups or groups[-1][0]['text']!=step['text']:groups.append([step])
+        elif step['action'] in SEARCH_READS:groups[-1].append(step)
+        else:return plan
+    if len(groups)!=len(keywords):return plan
+    repaired=steps[:first]
+    for keyword,group in zip(keywords,groups):
+        sample=search_operations({'action':'搜索框输入 '+keyword if keyword else '清空搜索框'},group)
+        repaired.extend(step for index,step in enumerate(sample) if step not in sample[:index])
+    return {**plan,'steps':repaired}
+
+
+DISTANCE_DIALOG='修改后的门店地址与发货地址距离较远，请确认您是否要更新到这个地址。门店是否已搬迁，请谨慎操作。'
+
+
+def bind_distance_confirmation(plan, original, expected, title=''):
+    """Handle the distance dialog at the address selection boundary."""
+    cancel=bool(re.search(r'(?:点(?:击)?|按下|选择)\s*[「“"]?取消|不(?:要|得)?(?:点(?:击)?|选择|按下)\s*[「“"]?确认',
+                          original+'\n'+title))
+    required=bool(re.search(r'(?m)^\s*(?:点击|点|按下)\s*「?确认更新',original) and DISTANCE_DIALOG in expected)
+    steps=plan['steps']
+    bound=[]
+    for index,step in enumerate(steps):
+        previous=steps[index-1] if index else {}
+        following=steps[index+1] if index+1<len(steps) else {}
+        is_address_selection=step['action']=='web_tap' and step.get('value') in (
+            '确认使用该地址','.lp-manual button[type=submit]')
+        if step['action']=='web_address_confirm' and cancel:
+            bound.append({**step,'distance_choice':'cancel','messages':[DISTANCE_DIALOG]})
+        elif (previous.get('action')=='web_tap' and previous.get('value')=='确认使用该地址'
+              and step['action']=='web_tap' and step.get('value') in ('取消','确认更新','.van-dialog__cancel','.van-dialog__confirm')):
+            continue
+        else:
+            bound.append(step)
+        if is_address_selection and following.get('action')!='web_address_confirm':
+            bound.append({'action':'web_address_confirm','by':'css','value':'.van-dialog__confirm',
+                          'messages':[DISTANCE_DIALOG],'required':required or cancel,
+                          'distance_choice':'cancel' if cancel else 'confirm'})
+    if len(bound)>80:raise ValueError('加入远距离弹窗检查后超过 80 个步骤，请拆分用例')
+    return {**plan,'steps':bound}
+
+
+def empty_search_keywords(original, expected):
+    operations=[line.strip() for line in original.splitlines() if line.strip()]
+    expectations=[line.strip() for line in expected.splitlines() if line.strip()]
+    if len(operations)!=len(expectations):return set()
+    return {search_text(operation) for operation, assertion in zip(operations,expectations)
+            if re.search(r'搜索|查询',operation) and
+            re.match(r'列表(?:为空|长度\s*[=＝]\s*0(?:\D|$))',assertion)
+            and search_text(operation)}
 
 
 def observation_operations(step,operations,reason='',history=()):
@@ -47,6 +145,14 @@ def observation_operations(step,operations,reason='',history=()):
         if item.get('action') in ('back','web_back') and previous in ('back','web_back'):
             result.append({'action':'record','value':'跳过连续返回：需重新观察页面后再决定，避免退出App'})
             continue
+        if item.get('action') in ('assert_input','web_assert_input','record','web_observe'):
+            duplicate=False
+            for prior in reversed(result):
+                if prior.get('action') not in SEARCH_READS|{'assert','assert_input'}:break
+                if prior==item:
+                    duplicate=True
+                    break
+            if duplicate:continue
         result.append(item)
         if item.get('action') in ('back','web_back','tap','web_tap','input','web_input'):previous=item['action']
         if item.get('action') not in ('input','web_input'):continue

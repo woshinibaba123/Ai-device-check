@@ -30,6 +30,41 @@ def locate_mac(png,target,runner=None):
         return {'center':[(x+w/2)*width,(y+h/2)*height]}
     except (KeyError,TypeError,ValueError):return None
 
+GUIDE_OCR_RUNNER = Path(__file__).resolve().parent / 'output/ocr-screen'
+
+
+def locate_guide_skip(png):
+    """Locate Skip only when Next is also visible on the onboarding overlay."""
+    runner = GUIDE_OCR_RUNNER
+    if not runner.is_file():
+        return None
+    with tempfile.NamedTemporaryFile(suffix='.png') as frame:
+        frame.write(png)
+        frame.flush()
+        try:
+            output = subprocess.run([str(runner), frame.name], capture_output=True,
+                                    text=True, timeout=5, check=True)
+            rows = json.loads(output.stdout)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+    if not isinstance(rows, list):
+        return None
+    labels = [row for row in rows if isinstance(row, dict)
+              and isinstance(row.get('text'), str)
+              and type(row.get('confidence')) in (int, float)
+              and row['confidence'] >= .5]
+    skip = [row for row in labels if row['confidence'] >= .8 and row['text'].strip().casefold() in {'跳过', 'skip', 'スキップ'}]
+    if len(skip) != 1 or not any(row['text'].strip().casefold() in {'下一步', 'next', '次へ'} for row in labels):
+        return None
+    x, y, w, h = (skip[0].get(key) for key in ('x', 'y', 'width', 'height'))
+    if any(type(value) not in (int, float) for value in (x, y, w, h)):
+        return None
+    if not (0 <= x < x+w <= 1 and 0 <= y < y+h <= 1):
+        return None
+    with Image.open(io.BytesIO(png)) as image:
+        return [(x+w/2)*image.width, (y+h/2)*image.height]
+
+
 def verified_store_header(png,store,runner=None):
     """Require full header identity and visible device-list anchors, not a fuzzy title."""
     from visual_store import canonical

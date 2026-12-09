@@ -22,6 +22,12 @@ def prepare():
     for name in ('index.html','parsed_cases.js','cloud_library.js','cloud-defaults.json','catalog.json','model_credit_reference.json'):
         source=resources/name
         if source.resolve()!=(root/name).resolve():shutil.copy2(source,root/name)
+    bundled_defaults = resources/'cloud-read-defaults.private.json'
+    if bundled_defaults.is_file():
+        import cloud_library
+        private_defaults = cloud_library.folder(root)/'defaults.private.json'
+        if not private_defaults.exists():
+            cloud_library.write(private_defaults, cloud_library.read(bundled_defaults, {}), private=True)
     if (resources/'presets').is_dir():
         (root/'presets').mkdir(exist_ok=True)
         for source in (resources/'presets').glob('*.json'):
@@ -51,7 +57,7 @@ def main():
                 window.load_html('<h2>环境尚未配置完成</h2><p>'+html.escape(str(error))+'</p><p>详细进度记录在数据目录 desktop.log。</p>')
         webview.start(setup);return
     import app,runtime_health
-    port=int(os.environ.get('DEVICECHECK_DESKTOP_PORT','18765'))
+    port=int(os.environ.get('DEVICECHECK_DESKTOP_PORT','18766'))
     try:server=app.ThreadingHTTPServer(('127.0.0.1',port),app.Handler)
     except OSError:
         webview.create_window('巡测 · 无法启动',html='<h2>桌面端已经运行，或本机端口被占用</h2><p>请检查已打开的巡测窗口后重试。</p>',width=640,height=300)

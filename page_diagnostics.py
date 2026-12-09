@@ -1,11 +1,13 @@
 """Observed navigation timings, API failures and anomaly-only capture decisions."""
 import json
+import math
 import re
 import time
 from pathlib import Path
 import automation
 import diagnostic_privacy as privacy
 import hybrid_webview
+import runtime_metrics
 
 ERROR_TEXT=re.compile(r'页面加载失败|加载出错|服务异常|服务器错误|网络异常|请求失败|无法访问|ERR_(?:CONNECTION|NAME|TIMED)|Internal Server Error|Application error|Something went wrong|ページを読み込め',re.I)
 
@@ -16,6 +18,7 @@ class Monitor:
     def __init__(self,explorer,job,folder,active,log,clock=time.monotonic):
         self.e=explorer;self.job=job;self.folder=Path(folder);self.active=active;self.log=log;self.clock=clock
         self.started_epoch_ms=time.time()*1000
+        self.defer_native_source=False
         self.busy=False;self.context='NATIVE_APP';self.pending=None;self.last=None;self.blank_since=None
         self.sensitive=False;self.recent_errors=[];self.action_starts=[];self.webview_creations={}
         self.last_collect=-100;self.seen=set();self.issue_keys=set();self.current_issues=[];self.rect=None;self.geometry_since={}
@@ -66,8 +69,28 @@ class Monitor:
                 from android_visual import AndroidVisual
                 AndroidVisual(self.e).screenshot()
             except (OSError,ValueError,RuntimeError):self.log('页面跳转早期采样失败，后续观察继续。')
-        if self.enabled() and self.context=='NATIVE_APP' and method=='GET' and path.endswith('/source') and isinstance(value,str):
+        if not self.defer_native_source and self.enabled() and self.context=='NATIVE_APP' and method=='GET' and path.endswith('/source') and isinstance(value,str):
             self.observe(value)
+
+    def sample_settled_source(self, read, h5_snapshot=None):
+        """Sample diagnostics once, after the caller finishes polling the native tree."""
+        previous=self.defer_native_source
+        self.defer_native_source=True
+        try:
+            source=read()
+        finally:
+            self.defer_native_source=previous
+        if not previous and self.enabled() and self.context=='NATIVE_APP' and isinstance(source,str):
+            try:
+                if h5_snapshot is None:self.observe(source)
+                else:self.observe(source,h5_snapshot=h5_snapshot)
+            except ContextRestoreError:
+                raise
+            except Exception as error:
+                import cancellation
+                if isinstance(error,cancellation.Cancelled):raise
+                self.log('本次监控采样失败，原操作结果保留')
+        return source
 
     def observe_h5(self, data):
         if not isinstance(data,dict):return
@@ -227,11 +250,17 @@ class Monitor:
             if source=='h5':success.add('200')
             failed=bool(record['error']) or isinstance(status,int) and (status==0 or status>=400) or code is not None and str(code) not in success
             record['failed']=failed;self.result['api_events'].append(record)
+            elapsed=record.get('elapsed_ms')
+            timing=(f'{elapsed:g} ms' if type(elapsed) in (int,float) and math.isfinite(elapsed)
+                    and elapsed>=0 else '未采集')
+            if not failed:
+                endpoint=privacy.clean(privacy.url(record['url']),self.e.secrets)
+                self.log(f'接口请求：{record["method"]} {endpoint} HTTP={status} code={code} 耗时={timing} 来源={source}')
             if failed:
                 self.log('接口调用原文：'+json.dumps(record,ensure_ascii=False,default=str))
                 self.result['api_errors'].append(record)
                 if isinstance(event.get('epoch_ms'),(int,float)):self.recent_errors.append((event['epoch_ms'],record['route'],'api_error'))
-                self.log('接口异常：'+record['method']+' '+record['url']+' HTTP='+str(status)+' code='+str(code)+' 参数='+json.dumps(record['params'],ensure_ascii=False)+' 响应摘要='+json.dumps(record.get('response_summary',{}),ensure_ascii=False)+' 耗时='+str(record.get('elapsed_ms'))+'ms 页面='+record['route'])
+                self.log('接口异常：'+record['method']+' '+record['url']+' HTTP='+str(status)+' code='+str(code)+' 参数='+json.dumps(record['params'],ensure_ascii=False)+' 响应摘要='+json.dumps(record.get('response_summary',{}),ensure_ascii=False)+' 耗时='+timing+' 页面='+record['route'])
         elif kind in ('file_selection','media_snapshot','media_feedback'):
             import media_evidence
             record=media_evidence.clean(event)
@@ -268,7 +297,7 @@ class Monitor:
         for name in ('api_events','api_errors','issues','webview_loads'):
             if len(self.result[name])>3000:self.result[name]=self.result[name][-3000:];self.result['dropped_events']+=1
 
-    def observe(self,source):
+    def observe(self,source,h5_snapshot=None):
         if self.busy or not self.active():return
         self.busy=True
         try:
@@ -285,10 +314,12 @@ class Monitor:
             if is_web:
                 if self.pending and self.pending['webview_seen'] is None:self.pending['webview_seen']=self.clock()
                 try:
-                    with hybrid_webview.WebView(self.e) as web:
-                        # Fallback also supports installed debug builds lacking the native bridge.
-                        web.js((Path(__file__).parent/'h5_diagnostics.js').read_text())
-                        h5=web.js("const s=window.__devicecheckDiagnosticsV1;return {route:location.origin+location.pathname+location.hash.split('?')[0],ready:!!s?.ready,sample:s?.sample?.(),events:s?.events||[]}",read_only=True)
+                    if h5_snapshot is not None:
+                        h5=h5_snapshot
+                    else:
+                        with hybrid_webview.WebView(self.e,origin='diagnostics',
+                                                    reuse_context=getattr(self.e,'platform',None)=='Android') as web:
+                            h5=web.diagnostic_snapshot()
                     if h5:
                         route=privacy.route(h5.get('route',''))
                         self.sensitive=bool((h5.get('sample') or {}).get('secure'))

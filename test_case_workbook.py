@@ -44,13 +44,14 @@ class WorkbookTests(unittest.TestCase):
         self.assertEqual(runner.preview(self.book,{'priority':'P0'})['selected'],2)
     def test_results_preserve_original_cells_and_native_parts(self):
         before=self.path.read_bytes();out=Path(self.tmp.name)/'result.xlsx'
-        workbook.annotate(self.book,[{'id':'手机全量:2','result':'pass','status':'已执行','reason':'a < b & c','screenshots':['/reports/proof.png']}],out)
+        workbook.annotate(self.book,[{'id':'手机全量:2','result':'pass','status':'已执行','reason':'a < b & c','screenshots':['/reports/proof.png'],'steps':[{'number':1,'action':'tap','status':'pass'}],'review_items':[{'number':2,'reason':'核对地址'}]}],out)
         self.assertEqual(self.path.read_bytes(),before)
         with zipfile.ZipFile(out) as z:
             self.assertEqual(z.read('native-part.bin'),b'keep native metadata')
             source=ET.fromstring(z.read('xl/worksheets/sheet1.xml'))
             cells={c.get('r'):''.join(c.itertext()) for c in source.findall('.//m:c',workbook.NS)}
             self.assertEqual(cells['H2'],'原备注');self.assertEqual(cells['I2'],'pass')
+            self.assertEqual(cells['M2'],'1 · OK · tap');self.assertEqual(cells['N2'],'2 · 核对地址')
             self.assertEqual(cells['K2'],'a < b & c');self.assertEqual(cells['J3'],'排除非手机')
             self.assertIsNotNone(source.find('m:mergeCells',workbook.NS))
     def test_input_snapshot_survives_original_replacement(self):

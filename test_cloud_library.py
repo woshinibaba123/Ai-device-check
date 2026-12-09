@@ -40,6 +40,10 @@ class CloudTests(unittest.TestCase):
         pub=parsed_cases.Store(self.publisher/'.runtime/parsed-case-library');s=pub.get(SUITE);pub.update_case(SUITE,s['revision'],'c1',{'title':'云端更新'})
         client.publish(self.publisher)
         result=client.pull(self.recipient);self.assertEqual(len(result['conflicts']),1);self.assertEqual(store.get(SUITE)['cases'][0]['title'],'本机编辑')
+        client.save_config(self.recipient, {'write_token': WRITE})
+        with self.assertRaisesRegex(ValueError, '同步冲突'):
+            client.publish(self.recipient)
+        self.assertEqual(client.request(self.publisher, '/v1/library')['version'], 2)
         client.pull(self.recipient,resolve=True);self.assertEqual(store.get(SUITE)['cases'][0]['title'],'云端更新')
         backups=list((client.folder(self.recipient)/'backups').glob('*/before.json'));self.assertTrue(any('本机编辑' in p.read_text() for p in backups))
         client.rollback(self.publisher,1);client.pull(self.recipient)

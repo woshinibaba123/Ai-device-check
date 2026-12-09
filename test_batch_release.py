@@ -1,3 +1,6 @@
+import json
+from pathlib import Path
+import tempfile
 import threading
 import unittest
 from unittest.mock import patch
@@ -16,3 +19,35 @@ class BatchReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,'run failed'):app.run_batch([])
             finalize.assert_called_once_with([])
         self.assertFalse(event.is_set())
+
+    def test_corrupt_optional_cache_does_not_block_batch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app.cloud_library.save_config(root, {'url': 'http://127.0.0.1:8848', 'read_token': 'test-token'})
+            state = root/'.runtime/cloud-memory/state.json'
+            state.parent.mkdir(parents=True)
+            state.write_text('{')
+            jobs = {'job': {'status': 'queued', 'logs': []}}
+
+            def complete(entries):
+                jobs['job']['status'] = 'passed'
+
+            with patch.object(app, 'ROOT', root), patch.object(app, 'JOBS', jobs), \
+                 patch.object(app, '_run_batch', side_effect=complete) as run, patch.object(app.cloud_memory, 'notify'):
+                app.run_batch([('job', {})])
+            run.assert_called_once_with([('job', {})])
+            self.assertEqual(jobs['job']['status'], 'passed')
+
+    def test_interrupted_batch_finalizes_pending_jobs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            jobs = {'job': {'status': 'queued', 'logs': []}}
+            with patch.object(app, 'ROOT', root), patch.object(app, 'JOBS', jobs), \
+                 patch.object(app, '_run_batch', side_effect=RuntimeError('run failed')), \
+                 patch.object(app.cloud_memory, 'sync'), patch.object(app.cloud_memory, 'notify'):
+                with self.assertRaisesRegex(RuntimeError, 'run failed'):
+                    app.run_batch([('job', {})])
+            report = json.loads((root/'reports/job/report.json').read_text())
+            self.assertEqual(jobs['job']['status'], 'failed')
+            self.assertEqual(report['status'], 'failed')
+            self.assertFalse(app.BATCH_RUNNING.is_set())

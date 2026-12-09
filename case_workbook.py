@@ -85,6 +85,30 @@ def read(path):
 def summary(book):
     return {'total':len(book['cases']),'mobile':sum(c['mobile'] for c in book['cases']),'excluded':sum(not c['mobile'] for c in book['cases']),'priorities':dict(Counter(c['priority'] for c in book['cases'] if c['mobile'])),'sheets':[{'name':s['name'],'count':sum(c['sheet']==s['name'] for c in book['cases'])} for s in book['sheets']]}
 
+STEP_STATUS={'pass':'OK','observed':'已记录','review':'待复核','reused':'复用导航',
+             'fail':'失败','blocked':'执行受阻','skipped':'跳过','not_run':'未执行'}
+
+
+def step_details(result):
+    details=[]
+    for step in result.get('steps',[])+result.get('pending_steps',[]):
+        web=step.get('web',{})
+        target=step.get('target') or web.get('selector','')
+        reason=step.get('review_reason') or step.get('reason') or step.get('note') or web.get('note','')
+        actual='；'.join(web.get('texts') or web.get('messages') or step.get('messages') or [])[:350]
+        if not actual and step.get('status')=='review':
+            actual=web.get('actual_text') or step.get('actual_text') or ''
+        status=STEP_STATUS.get(step.get('status'),step.get('status',''))
+        elapsed=f"{step['elapsed_ms']/1000:.2f} 秒" if 'elapsed_ms' in step else ''
+        details.append(' · '.join(str(x) for x in (step.get('number',''),status,step.get('action',''),elapsed,target,reason,actual) if x!=''))
+    return '\n'.join(details)
+
+
+def review_details(result):
+    return '\n'.join(' · '.join(str(value) for value in (item.get('number',''),item.get('target',''),item['reason']) if value!='')
+                     for item in result.get('review_items',[]))
+
+
 def annotate(book,results,destination):
     """Only add automation columns; all other ZIP entries and original cells survive."""
     by_id={r['id']:r for r in results}
@@ -105,13 +129,13 @@ def annotate(book,results,destination):
                 extra='<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf>'
                 changes['xl/styles.xml']=(styles[:match.start()]+opening+match[2]+extra+match[3]+styles[match.end():]).encode('utf-8')
         for sheet in book['sheets']:
-            entries={sheet['header_row']:['自动化备注','自动化执行状态','自动化原因','自动化证据']}
+            entries={sheet['header_row']:['自动化备注','自动化执行状态','自动化原因','自动化证据','自动化步骤明细','待复核项']}
             actual={}
             for case in book['cases']:
                 if case['sheet']!=sheet['name']:continue
                 result=by_id.get(case['id'],{})
                 if result:actual[case['row']]=result
-                entries[case['row']]=[result.get('result',''),result.get('status','未执行' if case['mobile'] else '排除非手机'),result.get('reason',case['scope_reason'] if not case['mobile'] else '尚未执行'),'; '.join(result.get('screenshots',[]))]
+                entries[case['row']]=[result.get('result',''),result.get('status','未执行' if case['mobile'] else '排除非手机'),result.get('reason',case['scope_reason'] if not case['mobile'] else '尚未执行'),'; '.join(result.get('screenshots',[])),step_details(result),review_details(result)]
             raw=source.read(sheet['xml']).decode('utf-8')
             def patch_row(match):
                 start,content,end=match.groups();nr=int(re.search(r'\br="(\d+)"',start)[1])
@@ -135,15 +159,16 @@ def annotate(book,results,destination):
                     clean=re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]','',str(value))[:32000]
                     content+='<c r="'+addr+'"'+(' s="'+str(wrapped_style)+'"' if wrapped_style is not None else '')+' t="inlineStr"><is><t xml:space="preserve">'+escape(clean)+'</t></is></c>'
                 if nr!=sheet['header_row']:
-                    widths=[16,22,80,80]
-                    needed=max(math.ceil(sum(2 if unicodedata.east_asian_width(ch) in ('W','F') else 1 for ch in str(value))/width) for value,width in zip(entries[nr],widths))
+                    widths=[16,26,80,80,85,70]
+                    needed=max(sum(max(1,math.ceil(sum(2 if unicodedata.east_asian_width(ch) in ('W','F') else 1 for ch in line)/width))
+                                   for line in str(value).split('\n')) for value,width in zip(entries[nr],widths))
                     height=max(float((re.search(r'\bht="([\d.]+)"',start) or [None,'15'])[1]),min(max(needed,2)*15,400))
                     start=re.sub(r'\s(?:ht|customHeight)="[^"]*"','',start)[:-1]+' ht="'+str(height)+'" customHeight="1">'
                 return start+content+end
             raw=re.sub(r'(<row\b[^>]*>)(.*?)(</row>)',patch_row,raw,flags=re.S)
             # Used-range metadata must include the appended columns.
             dimension=re.search(r'<dimension\b[^>]*\bref="([^"]+)"',raw)
-            last=max(entries);last_col=sheet['last_column']+4
+            last=max(entries);last_col=sheet['last_column']+6
             if dimension:
                 end=dimension[1].split(':')[-1]
                 last=max(last,int(re.search(r'\d+',end)[0]));last_col=max(last_col,column_number(end))
@@ -154,9 +179,9 @@ def annotate(book,results,destination):
             if cols:
                 for item in re.findall(r'<col\b[^>]*/>',cols[1]):
                     attrs=dict(ET.fromstring(item).attrib);low=int(attrs['min']);high=int(attrs['max'])
-                    for left,right in ((low,min(high,sheet['last_column'])),(max(low,sheet['last_column']+5),high)):
+                    for left,right in ((low,min(high,sheet['last_column'])),(max(low,sheet['last_column']+7),high)):
                         if left<=right:definitions.append({**attrs,'min':str(left),'max':str(right)})
-            for offset,width in enumerate((16,22,80,80),1):
+            for offset,width in enumerate((16,26,80,80,85,70),1):
                 index=str(sheet['last_column']+offset)
                 definitions.append({'min':index,'max':index,'width':str(width),'customWidth':'1'})
             definitions.sort(key=lambda d:int(d['min']))
@@ -171,28 +196,30 @@ def export_results(book, results, destination):
     if zipfile.is_zipfile(io.BytesIO(book.get('content', b''))):
         return annotate(book, results, destination)
     by_id={r['id']:r for r in results}
-    headers=['用例ID','标题','等级','前置条件','操作步骤','预期结果','测试数据','判定','执行状态','原因','已执行步骤','证据']
-    labels={'pass':'通过','fail':'失败','skip':'跳过','review':'待复核'}
+    headers=['用例ID','标题','等级','前置条件','操作步骤','预期结果','测试数据','判定','执行状态','原因','已执行步骤','证据','步骤明细','待复核项']
+    labels={'pass':'通过','fail':'失败','skip':'跳过','review':'待复核','blocked':'执行受阻'}
     counts=Counter(r.get('result') for r in results)
-    rows=[['自动化测试结果'],['通过',counts['pass'],'失败',counts['fail'],'待复核',counts['review'],'跳过',counts['skip']],
-          ['待复核不代表通过'],headers]
+    with_review=sum(bool(r.get('review_items')) for r in results)
+    pass_with_review=sum(r.get('result')=='pass' and bool(r.get('review_items')) for r in results)
+    rows=[['自动化测试结果'],['通过',counts['pass'],'失败',counts['fail'],'判定为待复核',counts['review'],'跳过',counts['skip'],'执行受阻',counts['blocked'],'含复核项',with_review,'通过但含复核项',pass_with_review],
+          ['执行判定与待复核项分别记录'],headers]
     for c in book['cases']:
         r=by_id.get(c['id'],{})
         rows.append([c['id'],c['title'],c.get('priority',''),c.get('precondition',''),c.get('steps',c.get('description','')),
                      c.get('expected',''),c.get('test_data',''),labels.get(r.get('result'),'未执行'),r.get('status','未执行'),
-                     r.get('reason',c.get('ai_pending','尚未执行')),len(r.get('steps',[])),'; '.join(r.get('screenshots',[]))])
+                     r.get('reason',c.get('ai_pending','尚未执行')),len(r.get('steps',[])),'; '.join(r.get('screenshots',[])),step_details(r),review_details(r)])
     def cell(value,addr,style):
         if type(value) in (int,float):return f'<c r="{addr}" s="{style}"><v>{value}</v></c>'
         clean=re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]','',str(value))[:32767]
         return f'<c r="{addr}" s="{style}" t="inlineStr"><is><t xml:space="preserve">{escape(clean)}</t></is></c>'
     xml_rows=[]
-    widths=[24,48,8,45,60,65,35,12,24,65,14,35]
+    widths=[24,48,8,45,60,65,35,12,24,65,14,35,85,70]
     for nr,row in enumerate(rows,1):
         style=2 if nr==4 else 3 if nr==1 else 1
         height=26 if nr<=4 else min(360,max(50,max((max(len(line) for line in str(v).split('\n'))/max(6,widths[i]/2)+str(v).count('\n'))*15 for i,v in enumerate(row))))
         xml_rows.append(f'<row r="{nr}" ht="{height:.0f}" customHeight="1">'+''.join(cell(v,column(i)+str(nr),style) for i,v in enumerate(row,1))+'</row>')
     columns=''.join(f'<col min="{i}" max="{i}" width="{w}" customWidth="1"/>' for i,w in enumerate(widths,1))
-    sheet=f'''<worksheet xmlns="{NS['m']}"><dimension ref="A1:L{len(rows)}"/><sheetViews><sheetView workbookViewId="0" showGridLines="0"><pane xSplit="2" ySplit="4" topLeftCell="C5" activePane="bottomRight" state="frozen"/></sheetView></sheetViews><cols>{columns}</cols><sheetData>{''.join(xml_rows)}</sheetData><autoFilter ref="A4:L{len(rows)}"/></worksheet>'''
+    sheet=f'''<worksheet xmlns="{NS['m']}"><dimension ref="A1:N{len(rows)}"/><sheetViews><sheetView workbookViewId="0" showGridLines="0"><pane xSplit="2" ySplit="4" topLeftCell="C5" activePane="bottomRight" state="frozen"/></sheetView></sheetViews><cols>{columns}</cols><sheetData>{''.join(xml_rows)}</sheetData><autoFilter ref="A4:N{len(rows)}"/></worksheet>'''
     styles=f'''<styleSheet xmlns="{NS['m']}"><fonts count="3"><font><sz val="11"/><name val="Arial"/></font><font><b/><color rgb="FFFFFFFF"/><sz val="11"/><name val="Arial"/></font><font><b/><sz val="15"/><name val="Arial"/></font></fonts><fills count="3"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF263B50"/><bgColor indexed="64"/></patternFill></fill></fills><borders count="1"><border/></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="4"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" applyAlignment="1"><alignment vertical="top" wrapText="1"/></xf><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf><xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>'''
     parts={
       '[Content_Types].xml':'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>',

@@ -4,9 +4,14 @@ import automation
 import cancellation
 
 
+class OutcomeUnconfirmed(RuntimeError):
+    pass
+
+
 def record(explorer, error):
     reason=automation.redact(str(error),explorer.secrets)
     row={'status':'failed_or_unconfirmed','reason':reason,'retried':False}
+    if isinstance(error,OutcomeUnconfirmed):row['confirmation_pending']=True
     failures=getattr(explorer,'save_failures',None)
     if not isinstance(failures,list):explorer.save_failures=[]
     explorer.save_failures.append(row)

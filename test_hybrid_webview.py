@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock,patch
 import automation, hybrid_webview, case_runner
 
 class HybridTests(unittest.TestCase):
@@ -103,6 +103,31 @@ process.stdout.write(JSON.stringify({result,clicked}));
         plan['steps'][0]['pick_end']='true'
         with self.assertRaises(ValueError):codebuddy_bridge.checked_plan(plan)
 
+    def test_missing_store_assertion_waits_for_matching_search_result(self):
+        e=self.explorer()
+        e.excel_observation_mode=True
+        e.stopped.return_value=False
+        e.diagnostics_monitor=None
+        web=hybrid_webview.WebView(e)
+        web.collect_diagnostics=Mock()
+        web.js=Mock(side_effect=[{'count':0},{'count':1,'label':'492KM'}])
+        with patch('time.sleep') as sleep:
+            result=web.perform({'action':'web_assert','by':'css','value':'.store-address-page__store-name','search_assertion':('492KM',0)})
+        self.assertTrue(result['present'])
+        sleep.assert_called_once()
+        self.assertEqual(web.js.call_args.args[1][-1],'492KM')
+        self.assertTrue(all(call.kwargs['read_only'] for call in web.js.call_args_list))
+
+    def test_map_confirmation_waits_for_resolved_selection_before_click(self):
+        e=self.explorer();e.stopped.return_value=False
+        web=hybrid_webview.WebView(e);web.collect_diagnostics=Mock()
+        web.js=Mock(side_effect=[{'ready':False},{'ready':True},
+            {'count':1,'element':{automation.ELEMENT:'confirm'},'label':'确认使用该地址'}])
+        with patch('time.sleep'):
+            web.perform({'action':'web_tap','value':'确认使用该地址'})
+        self.assertEqual(e.call.call_args.args[1],'/session/test/element/confirm/click')
+        self.assertEqual(e.call.call_count,1)
+
     def test_async_target_discovery_waits_without_replaying_click(self):
         from unittest.mock import patch
         e=self.explorer();e.stopped.return_value=False
@@ -127,6 +152,92 @@ process.stdout.write(JSON.stringify({result,clicked}));
         web.js=Mock(return_value={'route':'#/other','dialog':'距离无法核验'})
         with self.assertRaises(RuntimeError):web.perform(step)
 
+    def test_required_distance_dialog_waits_then_clicks_scoped_button_once(self):
+        from excel_execution_policy import DISTANCE_DIALOG
+        e=self.explorer();e.stopped.return_value=False
+        web=hybrid_webview.WebView(e)
+        step={'action':'web_address_confirm','value':'.van-dialog__confirm',
+              'messages':[DISTANCE_DIALOG],'required':True}
+        route='#/storeAddressManage/edit'
+        web.js=Mock(side_effect=[{'route':route,'dialog':'','form':True},
+                                 {'route':route,'dialog':DISTANCE_DIALOG,'confirm':{automation.ELEMENT:'scoped'}}])
+        with patch('time.sleep'):
+            self.assertTrue(web.perform(step)['confirmed_once'])
+        e.call.assert_called_once_with('POST','/session/test/element/scoped/click',{})
+
+    def test_distance_dialog_cancel_clicks_only_the_cancel_button(self):
+        from excel_execution_policy import DISTANCE_DIALOG
+        e=self.explorer();e.stopped.return_value=False
+        web=hybrid_webview.WebView(e)
+        web.js=Mock(return_value={'route':'#/storeAddressManage/edit','dialog':DISTANCE_DIALOG,
+                                  'confirm':{automation.ELEMENT:'cancel'}})
+        result=web.perform({'action':'web_address_confirm','value':'.van-dialog__confirm',
+                            'messages':[DISTANCE_DIALOG],'distance_choice':'cancel'})
+        self.assertTrue(result['cancelled_once'])
+        self.assertFalse(result['confirmed_once'])
+        self.assertEqual(web.js.call_args.args[1],['cancel'])
+        e.call.assert_called_once_with('POST','/session/test/element/cancel/click',{})
+
+    def test_empty_h5_field_types_without_clearing(self):
+        e=self.explorer()
+        web=hybrid_webview.WebView(e)
+        web.collect_diagnostics=Mock()
+        web.js=Mock(return_value={'count':1,'label':'搜索','editable':True,'value':'',
+                                  'element':{automation.ELEMENT:'search'}})
+        web.perform({'action':'web_input','by':'css','value':'input','text':'浦东'})
+        e.call.assert_called_once_with('POST','/session/test/element/search/value',{'text':'浦东'})
+
+    def test_address_recovery_backs_inside_h5_and_verifies_list(self):
+        e=self.explorer()
+        web=hybrid_webview.WebView(e)
+        web.js=Mock(side_effect=[{'route':'#/storeAddressManage/edit','dialog':''},
+                                 {'route':'#/storeAddressManage','ready':True}])
+        web.perform=Mock()
+        self.assertTrue(web.return_to_address_list(lambda:False,lambda _:None))
+        web.perform.assert_called_once_with({'action':'web_back'})
+        e.call.assert_not_called()
+
+    def test_address_recovery_closes_picker_then_editor_without_replaying_back(self):
+        e=self.explorer()
+        web=hybrid_webview.WebView(e)
+        route='#/storeAddressManage/edit'
+        picker={'route':route,'stage':'location-picker lp-map-screen','back':{automation.ELEMENT:'picker'}}
+        editor={'route':route,'stage':'form','back':{automation.ELEMENT:'editor'}}
+        web.js=Mock(side_effect=[picker,picker,editor,editor,
+                                 {'route':'#/storeAddressManage','ready':False},
+                                 {'route':'#/storeAddressManage','ready':True}])
+        self.assertTrue(web.return_to_address_list(lambda:False,lambda _:None))
+        self.assertEqual([call.args[1] for call in e.call.call_args_list],
+                         ['/session/test/element/picker/click','/session/test/element/editor/click'])
+
+    def test_address_recovery_does_not_act_on_unknown_popup(self):
+        web=hybrid_webview.WebView(self.explorer())
+        web.js=Mock(return_value={'route':'#/storeAddressManage/edit','dialog':'未知弹窗'})
+        web.perform=Mock()
+        self.assertFalse(web.return_to_address_list(lambda:False,lambda _:None))
+        web.perform.assert_not_called()
+
+    def test_store_lookup_stops_after_confirmed_empty_response(self):
+        from address_case_execution import ADDRESS_API
+        e=self.explorer();e.stopped.return_value=False
+        e.diagnostics_monitor=Mock()
+        e.diagnostics_monitor.result={'api_events':[{'method':'POST','url':ADDRESS_API,'failed':False,
+            'params':{'body':{'storeName':'Tokyo Store'}},'response_body':{'data':{'list':[]}}}]}
+        web=hybrid_webview.WebView(e);web.collect_diagnostics=Mock();web.js=Mock(return_value={'count':0})
+        with patch('time.sleep') as sleep, self.assertRaisesRegex(hybrid_webview.DOMTargetMissing,'已返回空列表'):
+            web.perform({'action':'web_tap','value':'//article','by':'xpath','store_lookup':('Tokyo Store',0)})
+        sleep.assert_not_called()
+        e.call.assert_not_called()
+
+    def test_map_lookup_stops_after_two_terminal_samples(self):
+        e=self.explorer();e.stopped.return_value=False;e.secrets=[]
+        web=hybrid_webview.WebView(e);web.collect_diagnostics=Mock()
+        web.js=Mock(side_effect=[{'count':0},True,{'count':0},True,{'count':1,'labels':['其他地点']}])
+        with patch('time.sleep') as sleep, self.assertRaisesRegex(hybrid_webview.DOMTargetMissing,'其他地点'):
+            web.perform({'action':'web_tap','value':'.lp-results button','by':'css','map_keyword':'苏州中心'})
+        sleep.assert_called_once()
+        e.call.assert_not_called()
+
     def explorer(self):
         e=Mock();e.base='/session/test';e.app_package='com.example.app';return e
 
@@ -135,6 +246,41 @@ process.stdout.write(JSON.stringify({result,clicked}));
         with self.assertRaises(RuntimeError):
             with hybrid_webview.WebView(e):pass
         self.assertEqual(e.call.call_count,1)
+
+    def test_cached_context_reuses_discovery_until_expiry(self):
+        e=self.explorer()
+        e.call.return_value=['NATIVE_APP','WEBVIEW_com.example.app']
+        with patch.object(hybrid_webview.time,'monotonic',return_value=100) as clock:
+            with hybrid_webview.WebView(e,reuse_context=True):pass
+            clock.return_value=120
+            with hybrid_webview.WebView(e,reuse_context=True):pass
+            clock.return_value=131
+            with hybrid_webview.WebView(e,reuse_context=True):pass
+        self.assertEqual([c.args[0] for c in e.call.call_args_list],
+                         ['GET','POST','POST','POST','POST','GET','POST','POST'])
+
+    def test_cached_context_failure_rediscovers_and_checks_uniqueness(self):
+        e=self.explorer()
+        e.stopped.return_value=False
+        name='WEBVIEW_com.example.app'
+        e.call.side_effect=[[name],None,None,RuntimeError('no such context'),None,
+                            [name,name+':secondary']]
+        with hybrid_webview.WebView(e,reuse_context=True):pass
+        with self.assertRaisesRegex(RuntimeError,'未发现唯一'):
+            with hybrid_webview.WebView(e,reuse_context=True):pass
+        self.assertIsNone(e._webview_context_cache)
+        self.assertEqual(e.call.call_args_list[-2].args,
+                         ('POST',e.base+'/context',{'name':'NATIVE_APP'}))
+        self.assertEqual(e.call.call_args.args,('GET',e.base+'/contexts'))
+
+    def test_chromedriver_startup_crash_retries_context_only(self):
+        e=self.explorer();e.stopped.return_value=False
+        e.call.side_effect=[['WEBVIEW_com.example.app'],RuntimeError('ChromeDriver crashed during startup.'),
+                            None,None,None]
+        with patch('time.sleep'), hybrid_webview.WebView(e,discovery_wait=5):
+            pass
+        self.assertEqual([c.args[2]['name'] for c in e.call.call_args_list if c.args[0]=='POST'],
+                         ['WEBVIEW_com.example.app','NATIVE_APP','WEBVIEW_com.example.app','NATIVE_APP'])
 
     def test_native_context_restored_after_assertion_failure(self):
         e=self.explorer();e.call.side_effect=[['NATIVE_APP','WEBVIEW_com.example.app'],None,{'count':0},None]

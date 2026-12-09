@@ -3,6 +3,8 @@ from contextvars import ContextVar
 import functools
 
 recorder = ContextVar('devicecheck_recorder', default=None)
+settled_source_readonly = ContextVar('settled_source_readonly', default=False)
+settled_source_reason = ContextVar('settled_source_reason', default='exploration')
 
 
 def timed(operation):
@@ -15,3 +17,9 @@ def timed(operation):
             return current.call(operation, lambda: fn(*args, **kwargs))
         return wrapped
     return decorate
+
+
+def emit(kind, **fields):
+    current = recorder.get()
+    if current is not None:
+        current.emit(kind, **fields)

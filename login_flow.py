@@ -20,9 +20,15 @@ def install_session_recovery(explorer, config, sleep, on_recovery=None):
     from automation import parse_ui, LoginBlocked
     source=explorer.source
     state={'active':False,'attempts':0}
+    explorer.login_recovery_terminal=None
+    def terminal(reason):
+        explorer.login_recovery_terminal=reason
+        raise LoginBlocked(reason)
     def recover():
+        if getattr(explorer,'login_recovery_terminal',None):terminal(explorer.login_recovery_terminal)
         if state['active']:raise LoginBlocked('登录恢复正在执行，禁止重复进入')
-        if state['attempts']>=2:raise LoginBlocked('本次任务登录恢复已达两次，登录状态持续失效')
+        if not config.get('account'):terminal('恢复登录缺少原测试账号配置')
+        if state['attempts']>=2:terminal('本次任务登录恢复已达两次，登录状态持续失效')
         state['attempts']+=1;state['active']=True
         explorer.log('检测到未登录，使用原测试账号的内置登录流程恢复。')
         try:

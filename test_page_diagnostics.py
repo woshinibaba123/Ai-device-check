@@ -112,6 +112,39 @@ class MonitorTests(unittest.TestCase):
         self.m.before('POST','/session/test/element/x/click',{});self.m.sensitive=True
         self.m.observe_frame(png.getvalue());self.assertFalse(self.m.result['issues'])
 
+    def test_native_observation_reuses_supplied_h5_snapshot(self):
+        self.e.nodes=[node('',kind='android.webkit.WebView')]
+        sample={'route':'https://example.test/#/storeAddressManage','ready':True,
+                'sample':{'content':True},'events':[]}
+        with patch.object(pd.hybrid_webview,'WebView') as web:
+            self.m.observe('<root/>',h5_snapshot=sample)
+            web.assert_not_called()
+        self.assertEqual(self.m.last['route'],sample['route'])
+
+    def test_settled_source_samples_only_the_final_tree(self):
+        from unittest.mock import Mock
+        self.m.observe=Mock()
+        def read():
+            for value in ('loading','intermediate','ready'):
+                self.m.after('GET','/session/test/source',None,value)
+            return 'ready'
+        self.assertEqual(self.m.sample_settled_source(read),'ready')
+        self.m.observe.assert_called_once_with('ready')
+        self.m.after('GET','/session/test/source',None,'later')
+        self.assertEqual(self.m.observe.call_count,2)
+
+    def test_success_and_failure_log_request_latency(self):
+        logs=[]
+        self.m.log=logs.append
+        self.m.event({'url':'https://example.test/api/list?token=example-secret','method':'GET',
+                      'http_status':200,'code':610000,'elapsed_ms':287},'h5')
+        self.m.event({'url':'/api/save','method':'PUT','http_status':500,'elapsed_ms':18.5},'native')
+        self.m.event({'url':'/api/legacy','http_status':200},'native')
+        self.assertIn('GET https://example.test/api/list HTTP=200 code=610000 耗时=287 ms',logs[0])
+        self.assertNotIn('example-secret',logs[0])
+        self.assertTrue(any('接口异常' in line and '耗时=18.5 ms' in line for line in logs))
+        self.assertIn('耗时=未采集',logs[-1])
+
     def test_h5_business_200_is_success_but_offline_is_failure(self):
         self.m.event({'kind':'api','url':'/api/clean/model','code':200,'http_status':200},'h5')
         self.assertFalse(self.m.result['api_events'][-1]['failed'])

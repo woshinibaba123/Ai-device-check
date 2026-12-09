@@ -66,8 +66,9 @@ class StepRecoveryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)/'cases.xlsx';fixture(p);book=case_workbook.read(p)
             results=case_runner.run(e,book,{'case_ids':['手机全量:6'],'plans':{'手机全量:6':plan}},lambda _:None,lambda *args:'/proof.png',lambda _:None,lambda:False,lambda _:None)
-        e.back.assert_not_called();self.assertEqual(results[0]['result'],'review')
+        e.back.assert_not_called();self.assertEqual(results[0]['result'],'pass')
         self.assertFalse(results[0]['steps'][0]['executed'])
+        self.assertEqual(results[0]['steps'][0]['status'],'skipped')
 
 
 if __name__=='__main__':unittest.main()
