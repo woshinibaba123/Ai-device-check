@@ -7,6 +7,7 @@ from pathlib import Path
 import automation
 import diagnostic_privacy as privacy
 import hybrid_webview
+import popup_handler
 import runtime_metrics
 
 ERROR_TEXT=re.compile(r'页面加载失败|加载出错|服务异常|服务器错误|网络异常|请求失败|无法访问|ERR_(?:CONNECTION|NAME|TIMED)|Internal Server Error|Application error|Something went wrong|ページを読み込め',re.I)
@@ -72,7 +73,7 @@ class Monitor:
         if not self.defer_native_source and self.enabled() and self.context=='NATIVE_APP' and method=='GET' and path.endswith('/source') and isinstance(value,str):
             self.observe(value)
 
-    def sample_settled_source(self, read, h5_snapshot=None):
+    def sample_settled_source(self, read, h5_snapshot=None, *, defer_h5=False,snapshot_signature=None):
         """Sample diagnostics once, after the caller finishes polling the native tree."""
         previous=self.defer_native_source
         self.defer_native_source=True
@@ -82,9 +83,19 @@ class Monitor:
             self.defer_native_source=previous
         if not previous and self.enabled() and self.context=='NATIVE_APP' and isinstance(source,str):
             try:
+                if defer_h5 and any('WebView' in node['kind'] for node in automation.parse_ui(source)):
+                    runtime_metrics.emit('h5_diagnostics_deferred', reason='before_h5_step')
+                    return source
+                if snapshot_signature is not None:
+                    nodes=automation.parse_ui(source)
+                    if (automation.signature(nodes)!=snapshot_signature or any(n['secure'] for n in nodes)
+                            or popup_handler.modal_present(nodes)):
+                        h5_snapshot=None
+                    elif h5_snapshot is not None:
+                        runtime_metrics.emit('h5_diagnostics_reused',reason='same_page_input')
                 if h5_snapshot is None:self.observe(source)
                 else:self.observe(source,h5_snapshot=h5_snapshot)
-            except ContextRestoreError:
+            except (ContextRestoreError,hybrid_webview.WebViewContextTimeout):
                 raise
             except Exception as error:
                 import cancellation
@@ -334,6 +345,8 @@ class Monitor:
                             self.issue(name,'current_dom',route)
                         if not getattr(self.e,'web_probe',None):
                             for event in h5.get('events',[]):self.event(event,'h5','runtime')
+                except hybrid_webview.WebViewContextTimeout:
+                    raise
                 except Exception:
                     try:self.e.call('POST',self.e.base+'/context',{'name':'NATIVE_APP'})
                     except Exception as error:raise ContextRestoreError('监控读取 H5 后无法恢复原生上下文，已停止避免误操作') from error

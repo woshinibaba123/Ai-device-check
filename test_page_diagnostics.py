@@ -133,6 +133,35 @@ class MonitorTests(unittest.TestCase):
         self.m.after('GET','/session/test/source',None,'later')
         self.assertEqual(self.m.observe.call_count,2)
 
+    def test_before_h5_step_defers_duplicate_dom_sampling(self):
+        from unittest.mock import Mock
+        self.m.observe=Mock()
+        web='<hierarchy><node class="android.webkit.WebView" /></hierarchy>'
+        native='<hierarchy><node class="android.widget.Button" text="我的" /></hierarchy>'
+        with patch.object(pd.automation,'parse_ui',side_effect=[
+                [{'kind':'android.webkit.WebView'}],[{'kind':'android.widget.Button'}]]):
+            self.assertEqual(self.m.sample_settled_source(lambda:web,defer_h5=True),web)
+            self.m.observe.assert_not_called()
+            self.assertEqual(self.m.sample_settled_source(lambda:native,defer_h5=True),native)
+        self.m.observe.assert_called_once_with(native)
+        self.assertFalse(self.m.defer_native_source)
+
+    def test_input_snapshot_is_reused_only_with_matching_native_tree(self):
+        from unittest.mock import Mock
+        original='<hierarchy><node class="android.webkit.WebView" text="地址" /></hierarchy>'
+        changed=original.replace('地址','历史')
+        snapshot={'ready':True,'sample':{'content':True}}
+        self.m.observe=Mock()
+        originals=[node('地址',kind='android.webkit.WebView')]
+        changes=[node('历史',kind='android.webkit.WebView')]
+        with patch.object(pd.automation,'parse_ui',side_effect=[originals,changes]):
+            sig=pd.automation.signature(originals)
+            self.m.sample_settled_source(lambda:original,h5_snapshot=snapshot,snapshot_signature=sig)
+            self.m.observe.assert_called_once_with(original,h5_snapshot=snapshot)
+            self.m.observe.reset_mock()
+            self.m.sample_settled_source(lambda:changed,h5_snapshot=snapshot,snapshot_signature=sig)
+            self.m.observe.assert_called_once_with(changed)
+
     def test_success_and_failure_log_request_latency(self):
         logs=[]
         self.m.log=logs.append

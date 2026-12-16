@@ -14,6 +14,16 @@ class WebSaveTests(unittest.TestCase):
         self.assertTrue(result['clicked_once']);self.assertEqual(result['api']['code'],0)
         web.e.call.assert_called_once_with('POST','/session/test/element/button/click',{})
         self.assertIn('restore',web.js.call_args.args[0])
+    def test_trigger_callback_precedes_wait_for_save_result(self):
+        web=self.web([])
+        on_click=Mock()
+        def observe(script,*args,**kwargs):
+            if kwargs.get('read_only'):
+                on_click.assert_called_once()
+                return [{'status':200,'code':0,'fields':{'data.saved':True}}]
+            return True
+        web.js.side_effect=observe
+        web_save.perform(web,self.step(),'button',on_click=on_click)
     def test_business_failure_and_field_mismatch_cannot_pass(self):
         for event in [{'status':500,'code':0},{'status':200,'code':1},{'status':200,'code':0,'fields':{'data.saved':False}}]:
             with self.assertRaises(AssertionError):web_save.perform(self.web([event]),self.step(),'button')

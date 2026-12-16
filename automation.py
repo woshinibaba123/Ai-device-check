@@ -229,6 +229,7 @@ class Explorer:
             deadline=time.monotonic()+timeout
             previous=None;stable=0
             readonly=runtime_metrics.settled_source_readonly.get()
+            verified_signature=runtime_metrics.settled_source_previous_signature.get() if readonly else None
             source=read()
             while not self.stopped():
                 nodes=parse_ui(source)
@@ -240,8 +241,9 @@ class Explorer:
                       and not any(n['secure'] for n in nodes) and not popup_handler.modal_present(nodes)
                       and not popup_handler.close_target(nodes)[0]
                       and not popup_handler.permission_target(nodes,False)[0])
-                if not loading and interactive and stable>=(1 if fast else 2):
-                    reason="stable"
+                same_verified_tree=fast and reads==1 and current==verified_signature
+                if not loading and interactive and (same_verified_tree or stable>=(1 if fast else 2)):
+                    reason="verified_snapshot" if same_verified_tree else "stable"
                     return self._note_route(source)
                 if time.monotonic()>=deadline:
                     reason="timeout"

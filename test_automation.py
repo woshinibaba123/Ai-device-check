@@ -6,6 +6,26 @@ A='<hierarchy><node class="android.widget.Button" package="com.example" text="�
 B='<hierarchy><node class="android.widget.Button" package="com.example" text="返回" clickable="true"/></hierarchy>'
 LOGIN='<hierarchy><node class="android.widget.EditText" package="com.example"/><node class="android.widget.EditText" package="com.example" password="true"/><node class="android.widget.Button" package="com.example" text="登录" clickable="true"/></hierarchy>'
 
+
+class SettledWebViewTests(unittest.TestCase):
+    def test_verified_tree_uses_one_fresh_read_and_changed_tree_uses_two(self):
+        import runtime_metrics
+        original=A.replace('</hierarchy>','<node class="android.webkit.WebView" /></hierarchy>')
+        changed=original.replace('详情','门店地址')
+        e=Explorer(Mock(),'test','Android',Mock(),Mock(),stopped=lambda:False)
+        readonly=runtime_metrics.settled_source_readonly.set(True)
+        verified=runtime_metrics.settled_source_previous_signature.set(signature(parse_ui(original)))
+        try:
+            for source,expected_reads in ((original,1),(changed,2)):
+                e.source=Mock(return_value=source)
+                with patch('automation.time.sleep'):
+                    self.assertEqual(e.settled_source(),source)
+                self.assertEqual(e.source.call_count,expected_reads)
+        finally:
+            runtime_metrics.settled_source_previous_signature.reset(verified)
+            runtime_metrics.settled_source_readonly.reset(readonly)
+
+
 class FakeDriver:
     def __init__(self,login=False):self.state='login' if login else 'A';self.clicked=[];self.elements={};self.typed=[]
     def source(self):return LOGIN if self.state=='login' else A.replace('</hierarchy>', '<node class="android.widget.TextView" package="com.example" content-desc="首页"/></hierarchy>') if self.state=='A' else B

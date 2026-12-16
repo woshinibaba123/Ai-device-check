@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import host_runtime
 import uia_health
+import socket
 import json, os, re, shutil, subprocess, sys, threading, time, uuid, urllib.request, urllib.error, urllib.parse
 import cancellation
 import runtime_health
@@ -197,13 +198,25 @@ def devices():
     found.extend(ios_real_device.discover(command))
     return {'reference_profiles':references, 'devices': found, 'diagnostics': {'Android': android, 'iOS': ios, 'HarmonyOS': harmony}, 'adb': adb}
 
+WEBVIEW_SWITCH_TIMEOUT = 20
+
+
 def raw_request(method, path, data=None, timeout=None):
+    switching_context = method == 'POST' and re.fullmatch(r'/session/[^/]+/context', path)
+    if timeout is None:
+        timeout = WEBVIEW_SWITCH_TIMEOUT if switching_context else 300 if method == 'POST' and path == '/session' else 90
     req = urllib.request.Request(host_runtime.appium_url() + path, data=json.dumps(data).encode() if data is not None else None, headers={'Content-Type': 'application/json'}, method=method)
     try:
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout or (300 if method == 'POST' and path == '/session' else 90)) as r: value = json.load(r).get('value')
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout) as r: value = json.load(r).get('value')
     except urllib.error.HTTPError as e:
         raise RuntimeError(e.read().decode()[:3000]) from e
-    except TimeoutError as e:
+    except (TimeoutError, socket.timeout, urllib.error.URLError) as e:
+        if isinstance(e,urllib.error.URLError) and not isinstance(e.reason,(TimeoutError,socket.timeout)):
+            raise
+        if switching_context:
+            raise hybrid_webview.WebViewContextTimeout(
+                f'Appium 切换 WebView/原生上下文超时（{timeout} 秒），已停止使用本次会话。'
+            ) from e
         endpoint=re.sub(r'/session/[^/]+','/session/[session]',path.split('?')[0])
         endpoint=re.sub(r'/element/[^/]+','/element/[element]',endpoint)
         raise RuntimeError('Appium 请求超时：'+method+' '+endpoint+'；未自动重试操作') from e
@@ -216,6 +229,8 @@ def request(method, path, data=None):
     return _request_impl(method,path,data)
 
 def _request_impl(method, path, data=None):
+    if getattr(CONTEXT,'context_timeout',None) is not None:
+        raise CONTEXT.context_timeout
     control = getattr(CONTEXT, 'control', cancellation.Control())
     monitor=getattr(CONTEXT,'monitor',None)
     if monitor:monitor.before(method,path,data)
@@ -223,10 +238,15 @@ def _request_impl(method, path, data=None):
         if method == 'POST' and path == '/session' and isinstance(value, dict) and value.get('sessionId'):
             try: raw_request('DELETE', '/session/'+value['sessionId'], timeout=10)
             except Exception: pass
-    value=control.call(lambda: raw_request(method, path, data), late_session)
+    try:
+        value=control.call(lambda: raw_request(method, path, data), late_session)
+    except hybrid_webview.WebViewContextTimeout as error:
+        CONTEXT.context_timeout=error
+        raise
     if monitor:
         try:monitor.after(method,path,data,value)
         except cancellation.Cancelled:raise
+        except hybrid_webview.WebViewContextTimeout:raise
         except page_diagnostics.ContextRestoreError:raise
         except Exception:monitor.log('本次监控采样失败，原操作结果保留')
     return value
@@ -251,6 +271,7 @@ def run_job(jid, cfg):
     import base64
     job = JOBS[jid]
     CONTEXT.monitor=None
+    CONTEXT.context_timeout=None
     monitor=None
     job['screenshot_policy']=cfg.get('screenshot_policy','anomalies_only')
     control = cancellation.Control(lambda: job.get('stop_requested', False))
@@ -626,6 +647,8 @@ def run_job(jid, cfg):
             try:
                 value=recorder.call(run_events.operation(method,path),lambda:request(method,path,data))
             except Exception as error:
+                if isinstance(error,hybrid_webview.WebViewContextTimeout):
+                    explorer.webview_context_failure=str(error)
                 log(f'Appium 请求失败 id={request_id} {method} {endpoint} 耗时={time.monotonic()-started:.2f}s 异常={type(error).__name__}')
                 raise
             log(f'Appium 请求完成 id={request_id} 耗时={time.monotonic()-started:.2f}s')
@@ -709,6 +732,8 @@ def run_job(jid, cfg):
             results=language_workflow.run(explorer,cfg['case_book'],login_cfg,cfg['flow_index']['project'],log,suite_capture,suite_progress,control.sleep)
             job['login']=getattr(explorer,'login_result',{'status':'not_confirmed'})
             job['status']='stopped' if job.get('stop_requested') else 'failed' if any(r['result']=='fail' for r in results) else 'blocked' if any(r['result']=='blocked' for r in results) else 'review' if any(r['result']=='review' for r in results) else 'passed'
+            if CONTEXT.context_timeout is not None:
+                job.update(status='blocked',failure_category='webview_context_timeout',failure_reason=str(CONTEXT.context_timeout))
             return
         if cfg.get('language',{}).get('phase')=='before_login':job['language']=explorer.switch_language(cfg['language'])
         auth_planned=cfg.get('test_mode')=='cases' and any(c.get('plan',{}).get('start_state','home')!='home' for c in case_runner.preview(cfg['case_book'],cfg.get('cases',{}),cfg.get('flow_index'))['cases'] if c.get('plan'))
@@ -898,8 +923,9 @@ def run_job(jid, cfg):
         if job.get('stop_requested'):
             job['status'] = 'stopped'
         if sid:
-            try: raw_request('DELETE', f'/session/{sid}', timeout=90)
+            try: raw_request('DELETE', f'/session/{sid}', timeout=5 if CONTEXT.context_timeout else 90)
             except Exception as e: log('会话清理失败: ' + str(e))
+        CONTEXT.context_timeout=None
         if owned_process and (owned_avd or job.get('stop_requested')):
             owned_process.terminate()
             try: owned_process.wait(timeout=2)

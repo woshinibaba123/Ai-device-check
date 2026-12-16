@@ -54,7 +54,7 @@ e.click();return true;
 '''
 
 
-def perform(web,step,element_id):
+def perform(web,step,element_id,*,on_click=None):
     # Repeat validation at the mutation boundary even when called outside case_runner.
     import case_runner
     case_runner.validate_plan({'steps':[step]})
@@ -72,6 +72,7 @@ def perform(web,step,element_id):
                 raise RuntimeError('提交点击结果不确定；需核对记录，不能自动重提')
         else:
             web.e.call('POST',web.e.base+'/element/'+element_id+'/click',{})
+        if on_click is not None:on_click()
         deadline=time.monotonic()+float(api.get('timeout',20))
         while time.monotonic()<deadline:
             if web.e.stopped():raise RuntimeError('保存已点击但测试停止；需核对记录，不能自动重提')

@@ -3,6 +3,16 @@ from unittest.mock import Mock,patch
 import automation, hybrid_webview, case_runner
 
 class HybridTests(unittest.TestCase):
+    def test_id_click_measures_lookup_and_trigger_without_page_wait(self):
+        e=self.explorer()
+        web=hybrid_webview.WebView(e)
+        web.js=Mock(return_value={'count':1,'element':{automation.ELEMENT:'target'},'label':'查询'})
+        with patch.object(hybrid_webview.time,'monotonic',side_effect=[10,10.12,10.42]):
+            result=web.perform({'action':'web_tap','by':'css','value':'[data-testid="store-address-search"]'})
+        self.assertEqual(result['id_action_timing'],{
+            'ids':['store-address-search'],'lookup_ms':120,'trigger_ms':300,'total_ms':420})
+        e.call.assert_called_once_with('POST',e.base+'/element/target/click',{})
+
     def test_snapshot_excludes_hidden_dialog_text(self):
         import json,shutil,subprocess
         if not shutil.which('node'):self.skipTest('Node required')
@@ -281,6 +291,13 @@ process.stdout.write(JSON.stringify({result,clicked}));
             pass
         self.assertEqual([c.args[2]['name'] for c in e.call.call_args_list if c.args[0]=='POST'],
                          ['WEBVIEW_com.example.app','NATIVE_APP','WEBVIEW_com.example.app','NATIVE_APP'])
+
+    def test_context_timeout_never_queues_native_recovery(self):
+        e=self.explorer()
+        e.call.side_effect=[['WEBVIEW_com.example.app'],hybrid_webview.WebViewContextTimeout('timeout')]
+        with self.assertRaises(hybrid_webview.WebViewContextTimeout):
+            with hybrid_webview.WebView(e,discovery_wait=5):pass
+        self.assertEqual(e.call.call_count,2)
 
     def test_native_context_restored_after_assertion_failure(self):
         e=self.explorer();e.call.side_effect=[['NATIVE_APP','WEBVIEW_com.example.app'],None,{'count':0},None]

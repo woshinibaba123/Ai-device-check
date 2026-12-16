@@ -17,6 +17,10 @@ class H5InputMismatch(AssertionError):
 class H5BackUnavailable(RuntimeError):
     pass
 
+
+class WebViewContextTimeout(RuntimeError):
+    """Appium may still be processing the switch after the client timed out."""
+
 WEB_ACTIONS={'web_tap','web_assert','web_input','web_assert_input','web_back','web_save','web_observe','web_drag','web_address_confirm'}
 
 
@@ -152,6 +156,7 @@ class WebView:
                     self._switch_cached_context(name)
                 except Exception as error:
                     e._webview_context_cache=None
+                    if isinstance(error,WebViewContextTimeout):raise
                     runtime_metrics.emit('webview_context',origin=self.origin,outcome='fallback')
                     if e.stopped():raise
                     try:e.call('POST',e.base+'/context',{'name':'NATIVE_APP'})
@@ -180,6 +185,7 @@ class WebView:
                 e.call('POST',e.base+'/context',{'name':choices[0]})
                 break
             except Exception as error:
+                if isinstance(error,WebViewContextTimeout):raise
                 try:e.call('POST',e.base+'/context',{'name':'NATIVE_APP'})
                 except Exception:raise error
                 if (attempt or not self.discovery_wait or e.stopped() or
@@ -202,6 +208,10 @@ class WebView:
 
     def __exit__(self,*args):
         e=self.e
+        if isinstance(args[1],WebViewContextTimeout):
+            e._webview_context_cache=None
+            e._active_webview_context=None
+            return
         if args[0] and self.reuse_context:e._webview_context_cache=None
         if getattr(e,'prefer_webview',False) is True and not args[0]:return
         try:e.call('POST',e.base+'/context',{'name':'NATIVE_APP'})
@@ -325,6 +335,9 @@ return {viewport_width:innerWidth,viewport_height:innerHeight,title:clean(docume
         self.collect_diagnostics()
         action=step['action']
         if action=='web_observe':
+            if step.get('address_test_ids'):
+                from address_selectors import for_device
+                step=for_device(step)
             if getattr(self.e,'excel_observation_mode',False) is not True:raise RuntimeError('页面观察仅用于Excel观察记录模式')
             data=self.js("""const [by,value]=arguments;
 const visible=e=>{if(!e||typeof e.getBoundingClientRect!=='function'||e.closest?.('#__vconsole'))return false;const r=e.getBoundingClientRect(),s=getComputedStyle(e);return r.width>0&&r.height>0&&s.display!=='none'&&s.visibility!=='hidden'};
@@ -387,7 +400,8 @@ groups[0].e.click();return 'header';""")
 
                 state=self.js(DOM_TARGETS+"""
 const cancel=arguments[0]==='cancel';
-const buttons=activeDialog?[...activeDialog.querySelectorAll(cancel?'.van-dialog__cancel':'.van-dialog__confirm')].filter(
+const dialog=arguments[1]&&!activeDialog?.closest('[data-testid="store-address-distance-dialog"]')?null:activeDialog;
+const buttons=dialog?[...dialog.querySelectorAll(cancel?'.van-dialog__cancel':'.van-dialog__confirm')].filter(
   e=>visible(e)&&!e.disabled&&e.getAttribute('aria-disabled')!=='true'&&(cancel?['取消']:['确认','确认更新']).includes(text(e))):[];
 return {route:location.hash.split('?')[0],dialog:activeDialog?text(activeDialog):'',
         confirm:buttons.length===1?buttons[0]:null,
@@ -395,7 +409,7 @@ return {route:location.hash.split('?')[0],dialog:activeDialog?text(activeDialog)
         picker:[...document.querySelectorAll('.lp-map-area,.lp-manual')].some(visible),
         rejected:[...document.querySelectorAll('.van-toast,.lp-manual [role=alert],.lp-manual .van-field__error-message')]
           .some(e=>visible(e)&&/地址(?:校验|验证|解析)失败|无法校验地址/.test(text(e)))};
-""",[choice],read_only=True)
+""",[choice,True] if step.get('address_test_ids') else [choice],read_only=True)
                 if state.get('route')!='#/storeAddressManage/edit':raise RuntimeError('不在地址编辑页，未点击确认')
                 if state.get('rejected'):
                     runtime_metrics.emit('address_validation',stage='rejected')
@@ -447,6 +461,9 @@ return {ready:picker.mapStatus==='ready'&&selected?.resolution==='resolved'&&!!s
                                          resolution=selection.get('resolution'))
                     raise AddressValidationIncomplete('地图落点尚未解析为有效地址，未点击确认使用该地址')
                 time.sleep(.3)
+        if step.get('address_test_ids'):
+            from address_selectors import for_device
+            step=for_device(step)
         target_script=DEBUG_OVERLAY_SETUP+DOM_TARGETS+'''const [by,value,clickable,writingInput,draggingMap,addressFormTap,firstMatch,searchStore,mapSelection]=arguments;
 if(addressFormTap&&(location.hash.split('?')[0]!=='#/storeAddressManage/edit'||activeDialog))return {count:0};
 const picker=draggingMap?document.querySelector('.location-picker')?.__vue__:null;
@@ -469,6 +486,9 @@ if(!found.length||found.length!==1&&!firstMatch)return {count:found.length,selec
             target_args.append(' '.join(search_lookup[0].split()))
         if action=='web_tap' and step.get('map_keyword'):
             target_args.extend([None,True])
+        ids=list(dict.fromkeys(re.findall(r'data-testid\s*=\s*["\']([a-zA-Z0-9_-]+)["\']',step['value'])))
+        measure=bool(ids and action in ('web_tap','web_input','web_drag','web_save'))
+        started=time.monotonic() if measure else None
         info=self.js(target_script,target_args,read_only=True)
         if info.get('count')==0 and search_lookup and action=='web_assert':
             store,first_event=search_lookup
@@ -520,7 +540,7 @@ return !!picker && picker.keyword?.trim()===arguments[0] && picker.resultKind===
         if observing and action in ('web_assert','web_assert_input'):
             return {'action':action,'selector':step['value'],'present':bool(info.get('count')),'match_count':info.get('count',0),'actual_text':info.get('label',''),'actual_value':info.get('value'),'expected_text':step.get('text'),'selection_policy':'first_match'}
         if info.get('count')==0:
-            if action=='web_tap' and 'lp-results' in step['value']:
+            if action=='web_tap' and ('lp-results' in step['value'] or 'location-picker-result' in step['value']):
                 candidates=self.js(DOM_TARGETS+"""
 const items=[...document.querySelectorAll('.lp-results li')].filter(visible);
 return {count:items.length,labels:items.slice(0,5).map(e=>text(e).slice(0,128))};
@@ -537,6 +557,10 @@ return {count:items.length,labels:items.slice(0,5).map(e=>text(e).slice(0,128))}
                     raise DOMTargetMissing(f'地图搜索返回 {count} 条，但未找到匹配的可点击选点（{detail}）。候选：{labels}')
             raise DOMTargetMissing('H5 DOM 未找到目标：'+step['value'])
         if info.get('count')!=1 and not observing:raise AssertionError('H5 控件未唯一匹配：'+step['value']+'（'+str(info.get('count',0))+' 个）')
+        located=time.monotonic() if measure else None
+        timing={}
+        def mark_triggered():
+            if measure:timing['id_action_timing']=runtime_metrics.id_action(ids,action,started,located)
         if info.get('secure'):raise RuntimeError('H5 密码字段由专用登录流程处理')
         element=info['element'];eid=element.get(automation.ELEMENT) or element.get('ELEMENT')
         if action in ('web_tap','web_input'):
@@ -564,10 +588,12 @@ return {count:items.length,labels:items.slice(0,5).map(e=>text(e).slice(0,128))}
                 {'type':'pointerDown','button':0},{'type':'pause','duration':600},
                 {'type':'pointerMove','duration':900,'x':end_x,'y':end_y,'origin':'viewport'},
                 {'type':'pointerUp','button':0}]+pick}]})
-            return {'action':action,'selector':step['value'],'start':[x,y],'end':[end_x,end_y],'sent_once':True,'picked_end':bool(pick)}
+            mark_triggered()
+            return {'action':action,'selector':step['value'],'start':[x,y],'end':[end_x,end_y],'sent_once':True,'picked_end':bool(pick),**timing}
         if action=='web_save':
             import web_save
-            return __import__('save_outcomes').nonblocking(web_save.perform)(self,step,eid)
+            saved=__import__('save_outcomes').nonblocking(web_save.perform)(self,step,eid,on_click=mark_triggered)
+            return {**saved,**timing}
         if action=='web_tap':
             try:
                 self.e.call('POST',self.e.base+'/element/'+eid+'/click',{})
@@ -578,6 +604,7 @@ return {count:items.length,labels:items.slice(0,5).map(e=>text(e).slice(0,128))}
                 # Bring this exact, previously resolved element into view once.
                 self.js("arguments[0].scrollIntoView({block:'center',inline:'nearest'});",[element])
                 self.e.call('POST',self.e.base+'/element/'+eid+'/click',{})
+            mark_triggered()
         elif action=='web_assert' and step.get('text') and step['text'] not in info.get('label',''):
             raise AssertionError('H5 页面未出现预期文字：'+step['text'])
         elif action=='web_input':
@@ -592,6 +619,7 @@ return {count:items.length,labels:items.slice(0,5).map(e=>text(e).slice(0,128))}
     setter.call(e,'');e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));''',[element])
             if step['text']:
                 self.e.call('POST',self.e.base+'/element/'+eid+'/value',{'text':step['text']})
+            mark_triggered()
         elif action=='web_assert_input':
             if info.get('value')!=step['text']:
                 limit=info.get('maxlength')
@@ -601,4 +629,4 @@ return {count:items.length,labels:items.slice(0,5).map(e=>text(e).slice(0,128))}
                         and info.get('value')==expected[:limit*2].decode('utf-16-le',errors='surrogatepass')):
                     return {'action':action,'matched':True,'input_truncated':True,'maxlength':limit}
                 raise H5InputMismatch('H5 输入内容与预期不一致')
-        return {'action':action,'selector':step['value'],'matched':True}
+        return {'action':action,'selector':step['value'],'matched':True,**timing}

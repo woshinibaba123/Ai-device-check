@@ -12,6 +12,7 @@ import hybrid_webview
 import excel_execution_policy as excel_policy
 import save_outcomes
 import address_case_execution
+import address_selectors
 
 ALIASES={
     '首页':['Home','首页'],'门店':['Store','门店'],'消息':['Message','消息'],'我的':['Mine','我的'],
@@ -104,11 +105,14 @@ def validate_plan(plan, require_assertion=True):
 def compile_case(case,override=None,index=None):
     if not case['mobile']:return None,case['scope_reason']
     if not case['steps'].strip() or not case['expected'].strip():return None,'缺少操作步骤或预期结果'
+    if override is None and case.get('address_ids_unbound'):return None,case['ai_pending']
     raw=override if override is not None else case.get('plan_text','')
     if raw or case.get('ai_pending'):
         try:
             plan=(validate_plan(json.loads(raw) if isinstance(raw,str) else raw,
                                 require_assertion=not bool(case.get('ai_incomplete'))) if raw else None)
+            if address_selectors.uses_ids(plan):
+                plan=address_selectors.map_plan(plan,address_selectors.for_workflow)
             replacement=address_case_execution.execution_plan(case,plan) if override is None else None
             if replacement:
                 plan=validate_plan(replacement)
@@ -165,7 +169,7 @@ def selected_cases(book,options):
         if set(ids)-{c['id'] for c in book['cases']}:raise ValueError('定向重测包含不存在的用例编号')
     return [c for c in book['cases'] if c['mobile'] and (not sheet or c['sheet']==sheet) and (not priority or c['priority']==priority) and (ids is None or c['id'] in ids)]
 
-def preview(book,options,index=None):
+def preview(book,options,index=None,*,device_selectors=True):
     overrides=options.get('plans',{})
     if not isinstance(overrides,dict):raise ValueError('执行计划映射必须为 JSON 对象')
     if set(overrides)-{c['id'] for c in book['cases']}:raise ValueError('执行计划含有不存在的用例 ID，请按工作表名:原行号填写')
@@ -179,7 +183,13 @@ def preview(book,options,index=None):
             partial_reason=''
         elif partial_reason and plan and any(s['action']=='web_address_confirm' and s.get('required') for s in plan['steps']):
             partial_reason='已绑定远距离弹窗确认；仍需核验实际距离、保存接口和保存后的地址'
+        raw=overrides.get(case['id'],case.get('plan_text'))
+        raw=json.loads(raw) if plan and isinstance(raw,str) and raw else raw
+        address_ids=bool(plan and isinstance(raw,dict) and address_selectors.uses_ids(raw))
+        if address_ids and device_selectors:
+            plan=address_selectors.map_plan(plan,address_selectors.for_device)
         rows.append({**{k:case[k] for k in ('id','sheet','row','title','group','priority','precondition','steps','expected')},'ready':bool(plan),'reason':reason,'plan':plan,'partial_reason':partial_reason,'address_scenario':address_scenario,'test_data':case.get('test_data','')})
+        if address_ids:rows[-1]['address_ids']=True
     return {'selected':len(rows),'ready':sum(r['ready'] for r in rows),'pending':sum(not r['ready'] for r in rows),'cases':rows,'excluded':[{'id':c['id'],'title':c['title'],'reason':c['scope_reason']} for c in book['cases'] if not c['mobile']]}
 
 H5_FORM_STEPS={'web_input','web_assert_input','web_assert','web_observe'}
@@ -277,7 +287,7 @@ def run(explorer,book,options,log,capture,progress,stopped,sleep):
 
 def _run(explorer,book,options,log,capture,progress,stopped,sleep):
     if options.get('evidence_policy','screenshots') not in ('screenshots','assertions'):raise ValueError('未知用例证据策略')
-    plans=preview(book,options,getattr(explorer,'flow_index',None));results=[]
+    plans=preview(book,options,getattr(explorer,'flow_index',None),device_selectors=False);results=[]
     seconds=int(options.get('seconds',0))
     if seconds<0:raise ValueError('用例总时长不能为负数；0 表示不限')
     budget_deadline=time.monotonic()+min(max(seconds,30),7200) if seconds else float('inf')
@@ -296,19 +306,25 @@ def _run(explorer,book,options,log,capture,progress,stopped,sleep):
         text=case['title']+' '+case['precondition']+' '+json.dumps(case['plan'],ensure_ascii=False)
         return bool(re.search(r'拒绝|不允许|禁止|不开启|关闭权限|deny|don.t allow',text,re.I))
     denial={'explicit':False};auth={'active':False}
-    def read_settled(h5_snapshot=None, *, reason='case_navigation', readonly=False):
+    def read_settled(h5_snapshot=None, *, reason='case_navigation', readonly=False,
+                     defer_h5=False, previous_signature=None, snapshot_signature=None):
         token=runtime_metrics.settled_source_reason.set(reason)
         readonly_token=runtime_metrics.settled_source_readonly.set(readonly)
+        signature_token=runtime_metrics.settled_source_previous_signature.set(previous_signature)
         try:
             monitor=getattr(explorer,'diagnostics_monitor',None)
             if monitor is None:return explorer.settled_source()
-            return monitor.sample_settled_source(explorer.settled_source,h5_snapshot=h5_snapshot)
+            return monitor.sample_settled_source(explorer.settled_source,h5_snapshot=h5_snapshot,
+                                                 defer_h5=defer_h5,snapshot_signature=snapshot_signature)
         finally:
+            runtime_metrics.settled_source_previous_signature.reset(signature_token)
             runtime_metrics.settled_source_readonly.reset(readonly_token)
             runtime_metrics.settled_source_reason.reset(token)
 
-    def stable_source(allow_web_dialog=False,h5_snapshot=None,*,reason='case_navigation',readonly=False):
-        source=read_settled(h5_snapshot,reason=reason,readonly=readonly);popup_taps={}
+    def stable_source(allow_web_dialog=False,h5_snapshot=None,*,reason='case_navigation',
+                      readonly=False,defer_h5=False,previous_signature=None,snapshot_signature=None):
+        source=read_settled(h5_snapshot,reason=reason,readonly=readonly,defer_h5=defer_h5,
+                            previous_signature=previous_signature,snapshot_signature=snapshot_signature);popup_taps={}
         for _ in range(4):
             nodes=automation.parse_ui(source)
             if not auth['active'] and any(n['secure'] for n in nodes):raise CaseBlocked('遇到登录/密码页面，未采集截图')
@@ -347,7 +363,8 @@ def _run(explorer,book,options,log,capture,progress,stopped,sleep):
         raise CaseBlocked('弹窗多次关闭后仍存在')
     def start_tab(nodes, entry_tab):
         if popup_handler.modal_present(nodes):return None
-        return find_node(nodes,{'action':'tap','value':entry_tab})
+        step=entry_tab if isinstance(entry_tab,dict) else {'action':'tap','value':entry_tab}
+        return find_node(nodes,step)
 
     def login_store_picker(nodes):
         return (any(n['label'].strip()=='切换门店' for n in nodes) and
@@ -402,12 +419,12 @@ def _run(explorer,book,options,log,capture,progress,stopped,sleep):
         detail='，当前前台为 '+foreground if foreground else '，无法取得当前前台应用标识'
         raise CaseEnvironmentBlocked('重开后未确认被测 App 页面就绪'+detail+'，当前用例未执行')
 
-    def settled_h5_sample(web, action):
-        # A navigation, tap, or write can change the WebView; sample those after native settling.
+    def settled_h5_sample(web, action, form_before=None):
         monitor=getattr(explorer,'diagnostics_monitor',None)
-        if action not in H5_READ_ONLY_STEPS or monitor is None or not monitor.enabled():
+        if (action not in H5_READ_ONLY_STEPS and not form_before) or monitor is None or not monitor.enabled():
             return None
         try:
+            if form_before and web.form_page()!=form_before:return None
             data=web.diagnostic_snapshot()
         except Exception:
             if stopped():raise
@@ -431,8 +448,16 @@ def _run(explorer,book,options,log,capture,progress,stopped,sleep):
             return False
 
     def reset(previous_incomplete_web, plan_steps, case):
-        entry_tab='我的' if plan_steps[0]['action']=='tap' and plan_steps[0].get('value')=='我的' else None
+        first_step=plan_steps[0]
+        if case.get('address_ids'):first_step=address_selectors.for_device(first_step)
+        entry_tab=(first_step if first_step['action']=='tap' and
+                   (first_step.get('by','label'),first_step.get('value')) in
+                   (('label','我的'),('id','mine-tab')) else None)
         selected_login_store=False
+        # A batch can inherit an old Android WebView whose renderer still
+        # advertises a DevTools page but no longer answers page commands.
+        clean_initial_webview=(getattr(explorer,'platform',None)=='Android' and case.get('address_ids')
+                               and entry_tab is not None and not any(row['steps'] for row in results))
 
         def handle_store_picker(nodes):
             nonlocal selected_login_store
@@ -446,7 +471,7 @@ def _run(explorer,book,options,log,capture,progress,stopped,sleep):
         for attempt in range(7):
             if stopped():raise CaseBlocked('用户停止')
             if nodes is None:
-                try:_,nodes=stable_source(allow_web_dialog=True)
+                try:_,nodes=stable_source(allow_web_dialog=True,defer_h5=clean_initial_webview)
                 except CaseEnvironmentBlocked:
                     if restarted:raise
                     log('当前页面不属于被测 App，重新打开 App 并等待起点就绪')
@@ -464,6 +489,12 @@ def _run(explorer,book,options,log,capture,progress,stopped,sleep):
                 return stable_source()
             has_web=any('WebView' in node['kind'] for node in nodes)
             address_start=address_case_execution.starts_at_address_list(case['plan'])
+            if has_web and not restarted and clean_initial_webview:
+                log('起点仍在上次运行的 WebView，先重开 App，再从原生入口进入')
+                reopen()
+                restarted=True
+                nodes=wait_for_reopened_app(entry_tab,handle_store_picker)
+                continue
             if has_web and not restarted and not tried_address_recovery and address_start:
                 tried_address_recovery=True
                 if recover_address_list(nodes):
@@ -514,6 +545,8 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
         result['verification_level']='ui_and_api' if case.get('plan') and any(s['action'] in ('save','dispatch','web_save') for s in case['plan']['steps']) else 'ui'
         result['evidence_policy']=options.get('evidence_policy','screenshots')
         if stopped():result.update(status='已停止',reason='用户停止，未完成用例')
+        elif getattr(explorer,'webview_context_failure',None):
+            result.update(result='blocked',status='未执行',reason=explorer.webview_context_failure)
         elif time.monotonic()>=budget_deadline:result.update(status='未执行',reason='达到用例批次时间上限')
         elif not case['ready']:result.update(result='skip',status='已跳过',reason=case['reason'])
         else:
@@ -586,6 +619,7 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                                                 'note':'已核对当前门店地址管理列表，复用导航'})
                         continue
                     step_started=time.monotonic()
+                    native_id_timing=None
                     same_page_action=(step['action']=='web_input' or
                                       step['action']=='web_tap' and (
                                           step.get('value')=='.store-address-edit__address-choice'
@@ -614,7 +648,12 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                             result['steps'].append({'number':number,'action':action,'status':'pass'})
                             continue
                         if cached_page is not None:
-                            current_nodes=automation.parse_ui(explorer.source())
+                            monitor=getattr(explorer,'diagnostics_monitor',None)
+                            if monitor is not None and explorer.platform=='Android':
+                                current_source=monitor.sample_settled_source(explorer.source,defer_h5=True)
+                            else:
+                                current_source=explorer.source()
+                            current_nodes=automation.parse_ui(current_source)
                             if (automation.signature(current_nodes)!=automation.signature(nodes)
                                     or any(n['secure'] for n in current_nodes)
                                     or popup_handler.modal_present(current_nodes)
@@ -622,8 +661,13 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                                     or popup_handler.permission_target(current_nodes,denial['explicit'])[0]):
                                 cached_page=None
                         if grouped_web is None and not reuse_h5_snapshot and cached_page is None:
+                            h5_step=action in hybrid_webview.WEB_ACTIONS
+                            defer_h5=(h5_step and explorer.platform=='Android'
+                                      and options.get('evidence_policy')=='assertions' and not auth['active'])
                             source,nodes=stable_source(allow_web_dialog=action in hybrid_webview.WEB_ACTIONS,
-                                                       reason='before_step')
+                                                       reason='before_step',
+                                                       readonly=defer_h5 and action in H5_READ_ONLY_STEPS,
+                                                       defer_h5=defer_h5)
                         if observing and action=='record':
                             messages=[automation.redact(n['label'],explorer.secrets)[:160] for n in nodes if n.get('label') and not n.get('secure') and not n.get('editable') and re.search(r'未找到|暂无|没有|不能为空|错误|失败|成功|不正确|无效|invalid|no results|empty',n['label'],re.I)]
                             result['steps'].append({'number':number,'action':'record','status':'observed','note':automation.redact(step.get('value',''),explorer.secrets),'messages':list(dict.fromkeys(messages))[:12]})
@@ -684,19 +728,33 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                                 operation={**operation,'store_lookup':(selected_store,first_api_event)}
                             if action=='web_tap' and map_keyword and 'lp-results' in step['value']:
                                 operation={**operation,'map_keyword':map_keyword}
+                            if case.get('address_ids'):
+                                operation={**operation,'address_test_ids':True}
                             h5_snapshot=None
+                            snapshot_signature=None
                             snapshot_page=None
                             readonly_tail=(groupable and action in H5_READ_ONLY_STEPS)
+                            reuse_input_sample=(groupable and diagnostics is not None and diagnostics.enabled()
+                                                and explorer.platform=='Android'
+                                                and action=='web_input' and step.get('value') in
+                                                (excel_policy.SEARCH_FIELD,'.lp-search input','#store-address-detail',
+                                                 'input[placeholder="请输入省份／州／地区"]',
+                                                 'input[placeholder="请输入城市"]',
+                                                 'input[placeholder="请输入街道地址及门牌号"]'))
                             if grouped_web is None:
                                 with hybrid_webview.WebView(explorer, discovery_wait=5, reuse_context=reuse_context, origin='case_step') as web:
+                                    form_before=web.form_page() if reuse_input_sample else None
                                     evidence=web.perform(operation)
-                                    h5_snapshot=settled_h5_sample(web,action)
+                                    h5_snapshot=settled_h5_sample(web,action,form_before)
                                     if read_only_pair or readonly_tail:snapshot_page=web.form_page()
                             else:
+                                form_before=grouped_page if reuse_input_sample else None
                                 evidence=grouped_web.perform(operation)
                                 if not next_groupable:
-                                    h5_snapshot=settled_h5_sample(grouped_web,action)
+                                    h5_snapshot=settled_h5_sample(grouped_web,action,form_before)
                                     if read_only_pair or readonly_tail:snapshot_page=grouped_web.form_page()
+                            if reuse_input_sample and h5_snapshot is not None:
+                                snapshot_signature=automation.signature(nodes)
                             if submits_address:
                                 runtime_metrics.emit('address_validation',stage='submit_action_completed')
                             if action=='web_input' and step.get('value')==excel_policy.SEARCH_FIELD:
@@ -723,13 +781,20 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                                     raise AssertionError('修改历史第一条新地址与本轮刚保存的地址不一致')
                                 evidence['history_matches_latest_save']=True
                             if grouped_web is None or not next_groupable:
+                                verified_signature=(automation.signature(nodes)
+                                                    if explorer.platform=='Android' and readonly_tail
+                                                    and isinstance(grouped_page,str) and grouped_page==snapshot_page
+                                                    and h5_snapshot is not None else None)
                                 if grouped_web is not None:
                                     runtime_metrics.emit('webview_group_closed',reason='tap_boundary' if action=='web_tap' else 'group_complete')
                                 if action=='web_tap':explorer._webview_context_cache=None
                                 web_group.close()
                                 grouped_web=grouped_page=None
                                 source,nodes=stable_source(allow_web_dialog=True,h5_snapshot=h5_snapshot,
-                                                           reason='after_h5_step',readonly=readonly_tail and isinstance(snapshot_page,str) and bool(snapshot_page))
+                                                           reason='after_h5_step',
+                                                           readonly=readonly_tail and isinstance(snapshot_page,str) and bool(snapshot_page),
+                                                           previous_signature=verified_signature,
+                                                           snapshot_signature=snapshot_signature)
                                 proof=capture('case-'+str(case['row'])+'-'+str(len(results))+'-step-'+str(number),source)
                                 if not proof and options.get('evidence_policy','screenshots')=='screenshots':raise CaseBlocked('H5 步骤截图未保存')
                                 if proof:result['screenshots'].append(proof)
@@ -754,6 +819,7 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                                 step_result={'status':'observed' if observing and action in ('web_assert','web_assert_input','web_observe') else 'pass'}
                             result['steps'].append({'number':number,'action':action,'web':evidence,**step_result})
                             continue
+                        if case.get('address_ids'):step=address_selectors.for_device(step)
                         if observing and action in ('assert','assert_absent','assert_selected','assert_count','assert_enabled','assert_input','assert_route'):
                             observed_nodes=automation.parse_ui(source,include_disabled=action in ('assert_count','assert_enabled'))
                             found=[n for n in observed_nodes if find_node([n],step,getattr(explorer,'control_aliases',{}))] if action!='assert_route' else []
@@ -772,7 +838,10 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                             found=[n for n in nodes if find_node([n],step,getattr(explorer,'control_aliases',{}))]
                             found=[n for n in found if not any(m['path'].startswith(n['path']+'/') for m in found if m is not n)]
                             if len(found)!=step['count']:raise AssertionError('控件数量不符：'+step['value']+'，实际 '+str(len(found))+'，预期 '+str(step['count']))
+                        measure_native=step.get('by')=='id' and action in ('tap','input','clear','input_local','input_secret','save','dispatch')
+                        lookup_started=time.monotonic() if measure_native else None
                         node=find_node(nodes,step,getattr(explorer,'control_aliases',{}),getattr(explorer,'adapter',None),first_match=observing) if 'value' in step else None
+                        located=time.monotonic() if measure_native else None
                         if action=='assert_enabled':
                             found=[n for n in nodes if find_node([n],step,getattr(explorer,'control_aliases',{}))]
                             if len(found)!=1:raise CaseBlocked('启用状态控件未唯一匹配：'+step['value'])
@@ -805,6 +874,8 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                                 http_probe.safe_fields(list(step['api'].get('equals',{})))
                                 if set(step['api'].get('equals',{}))-set(probe.manifest['response_fields']):raise CaseBlocked('响应字段未加入本次构建的观察范围，未点击保存')
                                 marker=probe.mark();explorer.tap(node)
+                                if measure_native:
+                                    native_id_timing=runtime_metrics.id_action([step['value']],action,lookup_started,located)
                                 until=min(budget_deadline,time.monotonic()+float(step['api'].get('timeout',20)))
                                 while time.monotonic()<until:
                                     if stopped():raise CaseBlocked('用户停止')
@@ -826,6 +897,8 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                                 eid=explorer.find({'by':'xpath','value':node['path']})
                                 if action=='clear':explorer.call('POST',explorer.base+'/element/'+eid+'/clear',{})
                                 else:explorer.type(eid,text,node)
+                            if measure_native and action not in ('save','dispatch'):
+                                native_id_timing=runtime_metrics.id_action([step['value']],action,lookup_started,located)
                         elif action=='back':
                             if back_saves():raise CaseBlocked('源码显示返回会保存数据，需使用 save 步骤绑定接口')
                             explorer.back(nodes)
@@ -850,7 +923,7 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                             reason='当前账号查询门店 '+selected_store+' 成功，但返回 0 条，无法进入用例指定门店'
                             result['steps'].append({'number':number,'action':step['action'],'status':'blocked','reason':reason})
                             raise CaseStoreUnavailable(reason) from error
-                        if step['action'] not in ('save','web_save') or stopped():
+                        if step['action'] not in ('save','web_save') or stopped() or isinstance(error,hybrid_webview.WebViewContextTimeout):
                             result['steps'].append({'number':number,'action':step['action'],
                                                     'status':'fail' if isinstance(error,AssertionError) else 'blocked',
                                                     'reason':automation.redact(error,explorer.secrets)[:500]})
@@ -863,7 +936,14 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                     finally:
                         if result['steps'] and result['steps'][-1]['number']==number:
                             elapsed=round((time.monotonic()-step_started)*1000)
-                            result['steps'][-1]['elapsed_ms']=elapsed
+                            item=result['steps'][-1]
+                            item['elapsed_ms']=elapsed
+                            id_timing=native_id_timing or item.get('web',{}).get('id_action_timing')
+                            if id_timing:
+                                item['id_action_timing']=id_timing
+                                ids=', '.join(id_timing['ids'])
+                                log(f"步骤 {number} ID {ids} 定位到触发 {id_timing['total_ms']:.2f} ms"
+                                    f"（查找 {id_timing['lookup_ms']:.2f} ms，触发 {id_timing['trigger_ms']:.2f} ms）")
                             if step['action'] in ('input','web_input'):
                                 log(f'输入步骤 {number} 耗时 {elapsed/1000:.2f} 秒（含操作与检查）')
                 location_observed=('定位冒烟' in case['title'] and observing and
@@ -890,7 +970,7 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                 probe=getattr(explorer,'http_probe',None);event=getattr(probe,'last_event',None) if probe else None
                 if event:reason+=api_note(event)
                 result.update(status='已停止' if stopped() else '执行受阻',reason=reason[:600])
-                if (isinstance(error,(CaseStoreUnavailable,hybrid_webview.AddressValidationIncomplete)) or isinstance(error,CaseEnvironmentBlocked) and not result['steps']
+                if (isinstance(error,(CaseStoreUnavailable,hybrid_webview.AddressValidationIncomplete,hybrid_webview.WebViewContextTimeout)) or isinstance(error,CaseEnvironmentBlocked) and not result['steps']
                         or isinstance(getattr(explorer,'login_recovery_terminal',None),str)) and not stopped():
                     result['result']='blocked'
             finally:
@@ -986,6 +1066,7 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
             probe=getattr(explorer,'http_probe',None)
             if probe and getattr(probe,'last_event',None):result['last_observed_api']=probe.last_event
             if (result['result'] in ('fail','blocked') and not stopped() and not auth['active']
+                    and not getattr(explorer,'webview_context_failure',None)
                     and not reused_empty and not isinstance(getattr(explorer,'login_recovery_terminal',None),str)):
                 try:
                     source,nodes=stable_source();proof=capture('case-'+str(len(results))+'-failure',source)

@@ -100,7 +100,10 @@ def step_details(result):
             actual=web.get('actual_text') or step.get('actual_text') or ''
         status=STEP_STATUS.get(step.get('status'),step.get('status',''))
         elapsed=f"{step['elapsed_ms']/1000:.2f} 秒" if 'elapsed_ms' in step else ''
-        details.append(' · '.join(str(x) for x in (step.get('number',''),status,step.get('action',''),elapsed,target,reason,actual) if x!=''))
+        timing=step.get('id_action_timing')
+        id_elapsed=(f"ID 定位到触发 {timing['total_ms']:.2f} ms"
+                    f"（查找 {timing['lookup_ms']:.2f} ms，触发 {timing['trigger_ms']:.2f} ms）") if timing else ''
+        details.append(' · '.join(str(x) for x in (step.get('number',''),status,step.get('action',''),elapsed,id_elapsed,target,reason,actual) if x!=''))
     return '\n'.join(details)
 
 

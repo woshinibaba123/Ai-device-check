@@ -201,7 +201,8 @@ class Store:
             cases.append({**{k:row.get(k,'') for k in FIELDS},'id':row['id'],'sheet':'已解析用例','row':n,'module':'已解析用例',
                 'group':'手机 App','mobile':True,'scope_reason':'从已解析用例库加载','plan_text':json.dumps(plan,ensure_ascii=False) if plan else '',
                 'ai_pending':'' if plan else missing_binding or row.get('partial_reason') or '需要重新 AI 分析或绑定运行步骤',
-                'ai_incomplete':row.get('partial_reason','') if plan else ''})
+                'ai_incomplete':row.get('partial_reason','') if plan else '',
+                'address_ids_unbound':bool(suite.get('address_id_locators') and not plan)})
         return {'path':'已解析用例：'+suite['name'],'content':json.dumps(suite,ensure_ascii=False).encode(),
                 'cases':cases,'sheets':[],'ai':True,'parsed_suite_id':identifier,'parsed_suite_revision':suite['revision']}
     def import_existing(self,cache):
