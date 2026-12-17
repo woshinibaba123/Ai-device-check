@@ -243,20 +243,26 @@ const editor=document.querySelector('.store-address-edit .location-picker');
 const form=editor?.querySelector('.lp-address-form-panel');
 const buttons=editor?[...editor.querySelectorAll('.lp-toolbar > button:first-child')].filter(
   e=>visible(e)&&!e.disabled&&e.getAttribute('aria-disabled')!=='true'): [];
+const search=[...document.querySelectorAll('input[type=search]')].filter(e=>visible(e)&&!e.disabled&&!e.readOnly);
 return {route, stage:editor?(form&&visible(form)?'form':editor.className):'',
         back:buttons.length===1?buttons[0]:null, dialog:activeDialog?text(activeDialog):'',
         editorBackStaysInWebView:window.history.length>1,
-        ready:[...document.querySelectorAll('input[type=search]')].some(e=>visible(e)&&!e.disabled&&!e.readOnly)};
+        ready:search.length===1, keyword:search.length===1?search[0].value:null};
 """
         previous=None
         actions=0
+        cleared_search=False
         for _ in range(10):
             if stopped():return False
             state=self.js(state_script,read_only=True)
             route=state.get('route')
             dialog=state.get('dialog')
             if route=='#/storeAddressManage':
-                if state.get('ready') and not dialog:return True
+                if state.get('ready') and not dialog:
+                    if not state.get('keyword'):return True
+                    if not cleared_search:
+                        self.perform({'action':'web_input','by':'css','value':'input[type="search"]','text':''})
+                        cleared_search=True
                 sleep(.3)
                 continue
             if route not in ('#/storeAddressManage/edit','#/storeAddressManage/history'):return False
@@ -331,7 +337,7 @@ const iconLabel=e=>{if(e.matches('.van-nav-bar__left,.van-icon-arrow-left')||e.c
 const controls=targetsList.filter(e=>!targetsList.some(c=>c!==e&&e.contains(c)&&text(c)===text(e))).slice(0,100).map(e=>({filled:['INPUT','TEXTAREA'].includes(e.tagName)?!!String(e.value||'').trim():undefined,selected:e.getAttribute('aria-selected')==='true'||e.classList.contains('van-picker-column__item--selected')||e.classList.contains('van-picker-column__item--active'),field:clean((e.closest('.van-field,.van-cell')?.querySelector('.van-field__label,.van-cell__title')?.innerText||'').trim(),80),tag:e.tagName.toLowerCase(),text:clean(e.innerText||e.getAttribute('aria-label')||e.getAttribute('placeholder')||e.getAttribute('title')||e.getAttribute('alt')||iconLabel(e)),selector:cssPath(e.closest('button,[role=button],a')||e),id:e.id||'',type:e.getAttribute('type')||''}));
 return {viewport_width:innerWidth,viewport_height:innerHeight,title:clean(document.title),path:location.pathname+location.hash.split('?')[0],visual_regions:[...document.querySelectorAll('canvas')].filter(visible).map(e=>({kind:'canvas',label:clean(e.getAttribute('aria-label')||e.title||'地图或自绘画布')})),dialog_visible:!!activeDialog,text:clean(visibleText.join('\\n'),4000),controls};''',read_only=True)
     @__import__('runtime_metrics').timed('h5_operation')
-    def perform(self,step):
+    def perform(self,step,*,allow_storefront_picker=False):
         self.collect_diagnostics()
         action=step['action']
         if action=='web_observe':
@@ -476,7 +482,17 @@ if(searchStore)found=found.filter(e=>e.closest('.store-address-page__card')&&tex
 const selectorMatches=found.length;
 if(mapSelection)found=found.filter(e=>!e.disabled&&e.getAttribute('aria-disabled')!=='true'&&getComputedStyle(e).pointerEvents!=='none');
 found=found.filter(e=>visible(e)&&(!writingInput||!activeDialog||activeDialog.contains(e)));found=found.filter(e=>!found.some(c=>c!==e&&e.contains(c)));
-if(!found.length||found.length!==1&&!firstMatch)return {count:found.length,selectorMatches};const e=found[0];return {count:found.length,element:e,debug_switch_hidden:hiddenDebugSwitches>0,secure:e.type==='password',label:text(e),address_validation:location.hash.split('?')[0]==='#/storeAddressManage/edit'&&e.matches('.lp-manual button[type=submit].lp-primary')&&text(e)==='提交并校验',editable:['INPUT','TEXTAREA'].includes(e.tagName),maxlength:e.maxLength,value:['INPUT','TEXTAREA'].includes(e.tagName)?e.value:null};'''
+if(!found.length||found.length!==1&&!firstMatch)return {count:found.length,selectorMatches};
+const e=found[0], route=location.hash.split('?')[0];
+const storefrontEntry=route==='#/storeAddressManage'&&e.matches('button[type="button"][data-testid="store-address-change-storefront-photo"]')&&
+  !!e.closest('article[data-testid="store-address-row"]')&&!activeDialog;
+const storefrontPicker=route==='#/storeAddressManage'&&
+  e.matches('button[data-testid="store-address-select-storefront-file"],button[data-testid="store-address-take-storefront-photo"]')&&
+  !!e.closest('.store-address-page__photo-preview');
+return {count:found.length,element:e,debug_switch_hidden:hiddenDebugSwitches>0,secure:e.type==='password',label:text(e),
+  storefront_entry:storefrontEntry,storefront_picker:storefrontPicker,
+  address_validation:route==='#/storeAddressManage/edit'&&e.matches('.lp-manual button[type=submit].lp-primary')&&text(e)==='提交并校验',
+  editable:['INPUT','TEXTAREA'].includes(e.tagName),maxlength:e.maxLength,value:['INPUT','TEXTAREA'].includes(e.tagName)?e.value:null};'''
         address_form_tap=action=='web_tap' and step.get('require_address_editor') is True
         observing=getattr(self.e,'excel_observation_mode',False) is True
         search_lookup=step.get('search_assertion') if action=='web_assert' else None
@@ -570,7 +586,10 @@ return {count:items.length,labels:items.slice(0,5).map(e=>text(e).slice(0,128))}
             authorized_preview = action=='web_tap' and ai_operator.password_preview_entry(self.e,info.get('label',''))
             # Geocoding the manual address prepares a selection; it does not save the store.
             address_validation = action=='web_tap' and info.get('address_validation') is True
-            if not authorized_save and not authorized_preview and not address_validation and any(word.casefold() in label for word in (automation.DEFAULT_SKIP+',save,保存,儲存,确认提交,confirm submission').split(',') if word):
+            storefront_preparation=(action=='web_tap' and info.get('count')==1 and
+                                    (info.get('storefront_entry') is True or
+                                     allow_storefront_picker and info.get('storefront_picker') is True))
+            if not (authorized_save or authorized_preview or address_validation or storefront_preparation) and any(word.casefold() in label for word in (automation.DEFAULT_SKIP+',save,保存,儲存,确认提交,confirm submission').split(',') if word):
                 raise RuntimeError('该 H5 操作需专用提交或设备控制流程，未执行')
         if action=='web_drag':
             # Touch coordinates belong to the WebView CSS viewport, not the native screen.

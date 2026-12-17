@@ -39,11 +39,28 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.suite['name'],'cases.xlsx')
         self.assertEqual(self.suite['source_filename'],'cases.xlsx')
         saved=self.store.update_case(self.suite['id'],self.suite['revision'],'Sheet:2',{'test_data':'PRIVATE_INPUT_VALUE'})
+        self.assertEqual(saved['cases'][0]['plan'],self.plan)
+        self.assertFalse(saved['cases'][0]['needs_reanalysis'])
         logs=self.store.logs(saved['id'])
         self.assertEqual(logs[-1]['action'],'case_updated')
         self.assertEqual(logs[-1]['fields'],['test_data'])
         self.assertNotIn('PRIVATE_INPUT_VALUE',json.dumps(logs))
         self.assertEqual(logs[-1]['excel_name'],'cases.xlsx')
+
+    def test_data_and_number_only_precondition_edits_preserve_plan_and_bind_input(self):
+        target={'by':'id','value':'staff-login-robot-number'}
+        plan={'requires':[],'steps':[{'action':'input',**target,'text':'TEST-OLD'},
+                                   {'action':'assert_input',**target,'text':'TEST-OLD'}]}
+        sid=self.suite['id']
+        saved=self.store.update_case(sid,self.suite['revision'],'Sheet:2',{'plan':plan})
+        saved=self.store.update_case(sid,saved['revision'],'Sheet:2',{
+            'precondition':'当前账号已登录\n【2】机器人生产编号：TEST-NEW（已激活）'})
+        self.assertEqual(saved['cases'][0]['plan'],plan)
+        self.assertFalse(saved['cases'][0]['needs_reanalysis'])
+        case=self.store.book(sid,saved['revision'])['cases'][0]
+        self.assertEqual([s['text'] for s in json.loads(case['plan_text'])['steps']],['TEST-NEW','TEST-NEW'])
+        saved=self.store.update_case(sid,saved['revision'],'Sheet:2',{'precondition':'切换到另一个账号'})
+        self.assertIsNone(saved['cases'][0]['plan'])
 
     def test_history_filename_recovered_by_fingerprint_only(self):
         import hashlib

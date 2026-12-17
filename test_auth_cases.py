@@ -1,4 +1,6 @@
 import json,unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch,Mock
 import case_runner as runner,codebuddy_bridge as bridge,auth_case_setup
@@ -70,6 +72,122 @@ class AuthCasesTests(unittest.TestCase):
         with patch('login_flow.prepare') as prepare,patch('login_flow.wait_post_login'),patch('login_flow.dismiss_onboarding'):
             exp.prepare_test_case('login');reset.assert_called_once();prepare.assert_called_once();exp.login.assert_not_called()
             exp.prepare_test_case('home');exp.prepare_test_case('home');exp.login.assert_called_once()
+
+    def test_installed_job_blocks_only_login_cases_and_preserves_app_data(self):
+        import app
+
+        def make_case(number, start_state, target):
+            plan={'start_state':start_state,'requires':[{'action':'assert','value':target}],
+                  'steps':[{'action':'assert','value':target}]}
+            return {'id':f'S:{number}','sheet':'S','row':number,'title':target,
+                    'module':'App','group':'App','priority':'P1','precondition':'','mobile':True,
+                    'steps':'查看目标页面','expected':'显示目标控件','plan_text':json.dumps(plan)}
+
+        auth=make_case(1,'login_config','首次启动配置')
+        home=make_case(2,'home','首页')
+        xml='<hierarchy><node class="android.widget.Button" package="com.example" text="首页" clickable="true"/></hierarchy>'
+        for include_home in (True,False):
+            with self.subTest(include_home=include_home), TemporaryDirectory() as tmp:
+                job={'id':'installed-auth','status':'running','logs':[],'screenshots':[]}
+                calls=[]
+
+                def request(method,path,data=None):
+                    calls.append((method,path))
+                    if path=='/session':
+                        return {'sessionId':'test','capabilities':{'appPackage':'com.example'}}
+                    if path.endswith('/source'):
+                        return xml
+
+                book={'cases':[auth,home] if include_home else [auth],'path':'cases.xlsx','content':b'', 'sheets':[]}
+                config={'platform':'Android','device':'fake','execution_mode':'installed',
+                        'bundle':'com.example','test_mode':'cases','case_book':book,
+                        'cases':{'start_from_current':True,'evidence_policy':'assertions'},
+                        'login':{'enabled':False}}
+                with patch.object(app,'ROOT',Path(tmp)),patch.dict(app.JOBS,{job['id']:job}), \
+                     patch.object(app,'command',return_value={'ok':True,'output':''}) as command, \
+                     patch.object(app,'request',side_effect=request),patch.object(app,'raw_request'), \
+                     patch.object(app.hybrid_webview,'ensure_driver',return_value=None), \
+                     patch('cancellation.Control.sleep'), \
+                     patch.object(Explorer,'login',return_value={'status':'not_requested'}) as login:
+                    app.run_job(job['id'],config)
+                self.assertEqual(job['status'],'blocked',job['logs'])
+                results=job['case_results']
+                self.assertEqual([row['result'] for row in results],
+                                 ['blocked','pass'] if include_home else ['blocked'])
+                self.assertEqual(results[0]['steps'],[])
+                self.assertEqual(results[0]['reason'],runner.ISOLATED_LOGIN_REQUIRED)
+                self.assertEqual(login.call_count,int(include_home))
+                self.assertFalse(any('/terminate_app' in url or '/activate_app' in url for _,url in calls))
+                self.assertFalse(any('clear' in call.args[0] for call in command.call_args_list))
+
+    def test_installed_job_runs_home_then_logs_out_through_the_app(self):
+        import app
+
+        def case(row, state, identifier):
+            check={'action':'assert','by':'id','value':identifier}
+            return {'id':f'S:{row}','sheet':'S','row':row,'title':identifier,
+                    'module':'App','group':'App','priority':'P1','precondition':'','mobile':True,
+                    'steps':'查看控件','expected':'控件可见',
+                    'plan_text':json.dumps({'start_state':state,'requires':[check],'steps':[check]})}
+
+        def button(identifier, text):
+            return f'<node package="com.example" resource-id="{identifier}" text="{text}" clickable="true"/>'
+
+        pages=[
+            button('home-tab','首页')+button('mine-tab','我的'),
+            button('mine-general-settings','通用设置'),
+            button('','账号'),
+            button('','退出账号')+button('','注销账号'),
+            '<node package="com.example" text="是否退出账号？"/>'+button('','确认'),
+            '<node package="com.example" class="android.widget.EditText" resource-id="login-account"/>'+
+            button('login-switch-mode','验证码登录'),
+        ]
+        state={'page':0}
+        clicked=[]
+
+        def source(_):
+            return '<hierarchy>'+pages[state['page']]+'</hierarchy>'
+
+        def tap(_,node):
+            clicked.append(node['id'] or node['label'])
+            state['page']+=1
+
+        def request(method,path,data=None):
+            if path=='/session':
+                return {'sessionId':'test','capabilities':{'appPackage':'com.example'}}
+            if 'terminate_app' in path or 'activate_app' in path:
+                self.fail('The recognized logout route needs no app restart')
+
+        book={'cases':[case(1,'login','login-account'),case(2,'home','home-tab')],
+              'path':'cases.xlsx','content':b'','sheets':[]}
+        with TemporaryDirectory() as tmp:
+            job={'id':'installed-logout','status':'running','logs':[],'screenshots':[]}
+            config={'platform':'Android','device':'fake','execution_mode':'installed',
+                    'bundle':'com.example','test_mode':'cases','case_book':book,
+                    'cases':{'start_from_current':True,'evidence_policy':'assertions'},
+                    'login':{'enabled':False}}
+            with patch.object(app,'ROOT',Path(tmp)),patch.dict(app.JOBS,{job['id']:job}), \
+                 patch.object(app,'command',return_value={'ok':True,'output':''}) as command, \
+                 patch.object(app,'request',side_effect=request),patch.object(app,'raw_request'), \
+                 patch.object(app.hybrid_webview,'ensure_driver',return_value=None), \
+                 patch('cancellation.Control.sleep'),patch('login_flow.dismiss_onboarding'), \
+                 patch.object(Explorer,'settled_source',autospec=True,side_effect=source), \
+                 patch.object(Explorer,'tap',autospec=True,side_effect=tap):
+                app.run_job(job['id'],config)
+        self.assertEqual(job['status'],'passed',job['logs'])
+        self.assertEqual([(row['id'],row['result']) for row in job['case_results']],
+                         [('S:2','pass'),('S:1','pass')])
+        self.assertEqual(clicked,['mine-tab','mine-general-settings','账号','退出账号','确认'])
+        self.assertFalse(any('clear' in call.args[0] for call in command.call_args_list))
+
+    def test_installed_login_page_is_reused_without_touching_session(self):
+        explorer=SimpleNamespace(app_package='com.example',stopped=lambda:False,tap=Mock(),call=Mock())
+        explorer.settled_source=Mock(return_value=(
+            '<hierarchy><node package="com.example" class="android.widget.EditText" resource-id="login-account"/>'
+            '<node package="com.example" resource-id="login-switch-mode"/></hierarchy>'))
+        auth_case_setup.open_login_by_logout(explorer,lambda _:None)
+        explorer.tap.assert_not_called()
+        explorer.call.assert_not_called()
 
 class RuntimeFieldTests(unittest.TestCase):
     def test_ambiguous_fields_are_blocked_and_password_role_requires_secure(self):

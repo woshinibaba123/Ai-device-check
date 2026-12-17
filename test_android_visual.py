@@ -17,6 +17,37 @@ class ADBTests(unittest.TestCase):
             self.assertFalse(v.owned_document_save(other))
         with patch.object(AndroidVisual,'run',side_effect=['mCurrentFocus=Window{ '+component+' }',dump]):v.foreground()
 
+    def test_open_document_picker_must_return_to_tested_app(self):
+        explorer=Device();explorer.device_id='serial'
+        component='com.google.android.documentsui/.picker.PickActivity'
+        dump=(f'topResumedActivity=ActivityRecord{{ {component} }}\n'
+              f' * Hist #1: ActivityRecord{{ {component} }}\n'
+              ' launchedFromPackage=app.test launchedFromFeature=null\n'
+              f' Intent {{ act=android.intent.action.OPEN_DOCUMENT cmp={component} }}\n'
+              ' resultTo=ActivityRecord{ app.test/.Main }')
+        for intent in ('OPEN_DOCUMENT','GET_CONTENT'):
+            activities=dump.replace('OPEN_DOCUMENT',intent)
+            with patch.object(AndroidVisual,'run',side_effect=['mCurrentFocus='+component,activities]):
+                AndroidVisual(explorer).foreground()
+        with patch.object(AndroidVisual,'run',side_effect=[
+                'mCurrentFocus='+component,dump.replace('resultTo=ActivityRecord{ app.test/','resultTo=ActivityRecord{ other.app/')]):
+            with self.assertRaises(ValueError):
+                AndroidVisual(explorer).foreground()
+
+    def test_owned_get_content_photo_picker_is_a_valid_foreground(self):
+        explorer=Device();explorer.device_id='serial'
+        component='com.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerGetContentActivity'
+        dump=(f'topResumedActivity=ActivityRecord{{abc u0 {component} t42}}\n'
+              f' * Hist #1: ActivityRecord{{abc u0 {component} t42}}\n'
+              ' launchedFromPackage=app.test launchedFromFeature=null\n'
+              ' resultTo=ActivityRecord{def u0 app.test/.Main t42}')
+        with patch.object(AndroidVisual,'run',side_effect=['mCurrentFocus='+component,dump]):
+            AndroidVisual(explorer).foreground()
+        with patch.object(AndroidVisual,'run',side_effect=[
+                'mCurrentFocus='+component,dump.replace('app.test/.Main','other.app/.Main')]):
+            with self.assertRaises(ValueError):
+                AndroidVisual(explorer).foreground()
+
     def test_upload_callback_is_current_and_does_not_expose_log_body(self):
         import time
         e=Device();e.device_id='serial';now=time.time()

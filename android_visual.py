@@ -40,24 +40,31 @@ class AndroidVisual:
             if self.owned_document_save(activities):
                 self.explorer.log('已确认系统文件保存窗口由被测 App 打开且返回同一 App。')
                 return
-            component='com.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerActivity'
-            if any(component in s for s in resumed):
+            if self._owned_document_picker(activities, r'(?:OPEN_DOCUMENT|GET_CONTENT)'):
+                self.explorer.log('已确认系统文件选择器由被测 App 打开且返回同一 App。')
+                return
+            component=r'com\.(?:google\.android|android)\.providers\.media\.module/(?:com\.android\.providers\.media\.photopicker)?\.PhotoPicker(?:GetContent)?Activity(?=[\s}])'
+            active_picker=next((match.group() for line in resumed if (match:=re.search(component,line))),None)
+            if active_picker:
                 for block in re.split(r'(?=\s+\* Hist\s+#)',activities):
-                    if (component in block and 'launchedFromPackage='+expected+' ' in block
+                    if (active_picker in block and 'launchedFromPackage='+expected+' ' in block
                             and re.search(r'resultTo=ActivityRecord\{[^\n]*\b'+re.escape(expected)+r'/',block)):
                         self.explorer.log('已确认系统照片选择器由被测 App 打开且返回同一 App。')
                         return
             raise ValueError('ADB 未确认前台为被测 App，未点击')
     def owned_document_save(self,activities=None):
+        return self._owned_document_picker(activities, 'CREATE_DOCUMENT')
+
+    def _owned_document_picker(self, activities, intent_action):
         expected=getattr(self.explorer,'app_package','')
         if not expected:return False
         if activities is None:activities=self.run(['shell','dumpsys','activity','activities'])
-        component='com.android.documentsui/.picker.PickActivity'
+        component=r'com\.(?:google\.)?android\.documentsui/\.picker\.PickActivity'
         resumed=[s for s in activities.splitlines() if 'topResumedActivity=' in s or 'mResumedActivity:' in s]
-        if not any(component in s for s in resumed):return False
+        if not any(re.search(component,s) for s in resumed):return False
         for block in re.split(r'(?=\s+\* Hist\s+#)',activities):
-            if (component in block and 'launchedFromPackage='+expected+' ' in block
-                    and re.search(r'Intent \{[^\n]*act=android.intent.action.CREATE_DOCUMENT\b[^\n]*cmp='+re.escape(component),block)
+            if (re.search(component,block) and 'launchedFromPackage='+expected+' ' in block
+                    and re.search(r'Intent \{[^\n]*act=android\.intent\.action\.'+intent_action+r'\b[^\n]*cmp='+component,block)
                     and re.search(r'resultTo=ActivityRecord\{[^\n]*\b'+re.escape(expected)+r'/',block)):
                 return True
         return False

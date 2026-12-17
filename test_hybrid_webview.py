@@ -227,6 +227,34 @@ process.stdout.write(JSON.stringify({result,clicked}));
         self.assertFalse(web.return_to_address_list(lambda:False,lambda _:None))
         web.perform.assert_not_called()
 
+    def test_address_recovery_clears_previous_store_search_once(self):
+        web=hybrid_webview.WebView(self.explorer())
+        state={'route':'#/storeAddressManage','ready':True,'keyword':'上一条用例门店'}
+        web.js=Mock(side_effect=[state,state,{**state,'keyword':''}])
+        web.perform=Mock()
+        self.assertTrue(web.return_to_address_list(lambda:False,lambda _:None))
+        web.perform.assert_called_once_with({'action':'web_input','by':'css','value':'input[type="search"]','text':''})
+
+    def test_storefront_guard_only_releases_preparation_controls(self):
+        step={'action':'web_tap','by':'css','value':'button'}
+        element={automation.ELEMENT:'photo'}
+        for entry,picker,explicit,allowed in (
+                (True,False,False,True),(False,True,True,True),
+                (False,True,False,False),(False,False,True,False)):
+            with self.subTest(entry=entry,picker=picker,explicit=explicit):
+                e=self.explorer()
+                web=hybrid_webview.WebView(e)
+                web.collect_diagnostics=Mock()
+                web.js=Mock(return_value={'count':1,'element':element,'label':'上传门头照',
+                                          'storefront_entry':entry,'storefront_picker':picker})
+                if allowed:
+                    web.perform(step,allow_storefront_picker=explicit)
+                    e.call.assert_called_once_with('POST','/session/test/element/photo/click',{})
+                else:
+                    with self.assertRaisesRegex(RuntimeError,'需专用提交'):
+                        web.perform(step,allow_storefront_picker=explicit)
+                    e.call.assert_not_called()
+
     def test_store_lookup_stops_after_confirmed_empty_response(self):
         from address_case_execution import ADDRESS_API
         e=self.explorer();e.stopped.return_value=False

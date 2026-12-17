@@ -71,6 +71,12 @@ DENY_LABELS=('deny',"don't allow",'refuse','不允许','拒绝','禁止')
 PERMISSION_TEXT=('权限','permission','would like to access','获取您的位置','位置信息','定位','相机','相册','麦克风',
                  '通讯录','存储空间','camera','location','microphone','contacts')
 
+def location_permission_prompt(nodes):
+    system=[n for n in nodes if n.get('package') in PERMISSION_PACKAGES]
+    return any(re.search(r'位置信息|位置权限|定位|location|位置情報',n.get('label',''),re.I)
+               or n.get('id','').rsplit('/',1)[-1].startswith('permission_location_accuracy')
+               for n in system) and permission_target(system)[0] is not None
+
 
 def permission_target(nodes,deny=False):
     if not nodes:return None,''

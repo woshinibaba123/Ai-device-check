@@ -12,6 +12,32 @@ from pathlib import Path
 LOCK=threading.RLock()
 SETTINGS=('source','h5_source','execution_mode','adapter_id','entrypoint','model','region','target_language','call_acceptance','excel_observation_mode')
 FIELDS=('title','priority','precondition','steps','expected','test_data')
+ROBOT_NUMBER_LINE=re.compile(
+    r'^[ \t]*(?:【\d+】[ \t]*)?(?:机器人(?:生产)?编号|机器人机编|机编)[ \t]*[：:=][ \t]*'
+    r'([A-Za-z0-9][A-Za-z0-9_-]{3,63})(?=\s|[（(，,。；;]|$).*$',re.M)
+ROBOT_NUMBER_INPUTS={'register-robot-number','staff-login-robot-number'}
+
+
+def bind_robot_test_data(plan,row):
+    """Use an explicit number only when the plan has one unambiguous number input."""
+    number=robot_test_number(row)
+    inputs=[(i,s) for i,s in enumerate(plan['steps']) if s['action']=='input' and s.get('by')=='id'
+            and s.get('value') in ROBOT_NUMBER_INPUTS]
+    if not number or len(inputs)!=1:
+        return plan
+    index, input_step=inputs[0]
+    target=input_step['value']
+    previous=input_step.get('text')
+    return {**plan,'steps':[
+        {**s,'text':number} if i==index or (i>index and
+            s['action']=='assert_input' and s.get('by')=='id' and s.get('value')==target
+            and s.get('text')==previous and previous) else s
+        for i,s in enumerate(plan['steps'])]}
+
+
+def robot_test_number(row):
+    numbers=set(ROBOT_NUMBER_LINE.findall(row.get('test_data','')+'\n'+row.get('precondition','')))
+    return next(iter(numbers)) if len(numbers)==1 else None
 
 
 def now():return datetime.now().astimezone().isoformat(timespec='seconds')
@@ -128,13 +154,21 @@ class Store:
             suite=self.get(identifier);self.check(suite,revision)
             row=next((c for c in suite['cases'] if c['id']==case_id),None)
             if row is None:raise ValueError('用例不存在或已删除')
+            business_changed=any(k in changes and changes[k]!=row.get(k) for k in ('steps','expected'))
+            if 'precondition' in changes and isinstance(changes['precondition'],str):
+                def conditions(text):
+                    return [line.strip() for line in text.splitlines()
+                            if line.strip() and not ROBOT_NUMBER_LINE.fullmatch(line)]
+                before=conditions(row.get('precondition',''))
+                after=conditions(changes['precondition'])
+                business_changed=business_changed or before!=after
             for key,value in changes.items():
                 if key=='plan':continue
                 if not isinstance(value,str) or len(value)>30000:raise ValueError('用例文本无效或过长')
                 if key in ('title','steps','expected') and not value.strip():raise ValueError('标题、业务步骤和预期不能为空')
                 if key=='priority' and value not in ('P0','P1','P2','P3'):raise ValueError('用例等级无效')
                 row[key]=value
-            if any(k in changes for k in ('steps','expected','precondition','test_data')):
+            if business_changed:
                 import excel_ai
                 row['business_steps']=excel_ai.business_case(row)['business_steps']
                 row.update(plan=None,partial_reason='业务描述已修改，需重新 AI 分析或编辑运行步骤',needs_reanalysis=True)
@@ -198,6 +232,8 @@ class Store:
             if case_ids is not None and row['id'] not in case_ids:continue
             missing_binding=binding_error if any(marker in json.dumps(row,ensure_ascii=False) for marker in (cloud_library.PARAM,cloud_library.ROBOT_PARAM)) else ''
             plan=row.get('plan') if not row.get('needs_reanalysis') and not missing_binding else None
+            if plan and any(s['action']=='input' and s.get('value') in ROBOT_NUMBER_INPUTS for s in plan['steps']):
+                plan=bind_robot_test_data(plan,row)
             cases.append({**{k:row.get(k,'') for k in FIELDS},'id':row['id'],'sheet':'已解析用例','row':n,'module':'已解析用例',
                 'group':'手机 App','mobile':True,'scope_reason':'从已解析用例库加载','plan_text':json.dumps(plan,ensure_ascii=False) if plan else '',
                 'ai_pending':'' if plan else missing_binding or row.get('partial_reason') or '需要重新 AI 分析或绑定运行步骤',

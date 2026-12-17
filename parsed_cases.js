@@ -39,11 +39,25 @@
   open.id='parsedLibraryEntry';
   excelEntryButton.after(open);
   let suite=null,selectedCase=null,chosen=new Set(),pending=new Map(),timer=null,queue=Promise.resolve(),saveError=null,writing=0;
+  const draftKey=(suiteId,caseId)=>'devicecheck-test-data-draft:'+suiteId+':'+caseId;
+  function readDraft(suiteId,caseId){
+    try{
+      const draft=JSON.parse(localStorage.getItem(draftKey(suiteId,caseId)));
+      return draft&&typeof draft.base==='string'&&typeof draft.value==='string'?draft:null;
+    }catch{return null}
+  }
+  function writeDraft(suiteId,caseId,draft){
+    try{
+      if(draft)localStorage.setItem(draftKey(suiteId,caseId),JSON.stringify(draft));
+      else localStorage.removeItem(draftKey(suiteId,caseId));
+    }catch{}
+  }
   const tag=c=>c.needs_reanalysis?'待重新分析':c.plan?(c.partial_reason?'部分步骤':'可测试'):'待绑定';
   const fail=e=>{status.textContent=e.message||String(e);status.style.color='#b42318'};
   const note=text=>{status.textContent=text;status.style.color='';};
-  async function request(path,body){
-    const r=await fetch('/api/parsed-cases'+path,body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  async function request(path,body,keepalive=false){
+    const payload=body===undefined?null:JSON.stringify(body);
+    const r=await fetch('/api/parsed-cases'+path,payload===null?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:payload,keepalive:keepalive&&new TextEncoder().encode(payload).length<48*1024});
     const data=await r.json();if(!r.ok)throw Error(data.error||'用例库请求失败');return data;
   }
   async function loadLogs(id=suite?.id){
@@ -75,10 +89,21 @@
   }
   async function loadSuite(id){
     await flush();suite=await request('/'+encodeURIComponent(id));groups.value=id;selectedCase=suite.cases[0]?.id||null;
+    const recoverable=[];
+    for(const c of suite.cases){
+      const draft=readDraft(id,c.id),saved=c.test_data||'';
+      if(!draft)continue;
+      if(draft.value===saved){writeDraft(id,c.id,null);continue;}
+      recoverable.push(c.id);
+      if(draft.base===saved)queueEdit(c.id,'test_data',draft.value);
+    }
+    if(recoverable.length)selectedCase=recoverable[0];
     chosen=new Set(suite.cases.map(c=>c.id));name.value=suite.name;controls.hidden=false;saveError=null;activate();renderList();renderEditor();
     sourceInfo.textContent=suite.cloud_origin?'云端版本 '+suite.cloud_origin.version+' · 目标门店等运行参数在本机云端配置中填写':'来源 Excel：'+(suite.source_filename||'历史记录尚未关联原文件');
     await loadLogs(id);
-    note('已加载 '+suite.cases.length+' 条 · 保存在本机，修改后自动保存');
+    if(pending.size){note('已恢复本机测试数据草稿，正在保存…');await drain();}
+    else if(recoverable.length)note('已恢复本机测试数据草稿，请核对后编辑保存。');
+    else note('已加载 '+suite.cases.length+' 条 · 保存在本机，修改后自动保存');
   }
   groups.onchange=()=>{if(groups.value)loadSuite(groups.value).catch(fail)};
   function renderList(){
@@ -94,8 +119,15 @@
     if(!rows.length){const p=document.createElement('p');p.textContent='没有匹配的用例';list.append(p)}
     run.textContent='测试所选用例（'+chosen.size+'）';activate();
   }
-  function schedule(caseId,field,value){
+  function queueEdit(caseId,field,value){
     pending.set((caseId||'suite')+'\0'+field,{caseId,field,value});saveError=null;note('修改待保存…');
+  }
+  function schedule(caseId,field,value){
+    if(field==='test_data'){
+      const saved=suite.cases.find(c=>c.id===caseId)?.test_data||'';
+      writeDraft(suite.id,caseId,{base:saved,value});
+    }
+    queueEdit(caseId,field,value);
     clearTimeout(timer);timer=setTimeout(()=>{timer=null;drain().catch(fail)},650);
   }
   name.oninput=()=>schedule(null,'name',name.value);
@@ -106,10 +138,17 @@
     queue=queue.then(async()=>{
       for(const [index,update] of updates.entries()){
         const body={id,revision:suite.revision};
+        const isTestData=update.field==='test_data';
+        const previous=isTestData?suite.cases.find(c=>c.id===update.caseId)?.test_data||'':'';
         if(update.caseId){body.case_id=update.caseId;body.changes={[update.field]:update.value}}
         else body.name=update.value;
         try{
-          const saved=await request('/update',body);suite=saved;activate();
+          const saved=await request('/update',body,isTestData);suite=saved;activate();
+          if(isTestData){
+            const draft=readDraft(id,update.caseId);
+            if(draft?.value===update.value)writeDraft(id,update.caseId,null);
+            else if(draft?.base===previous)writeDraft(id,update.caseId,{...draft,base:update.value});
+          }
           if(update.caseId&&['steps','expected','precondition','test_data'].includes(update.field)){
             const area=editor.querySelector('[data-plan-editor]');if(area&&document.activeElement!==area)area.value=JSON.stringify(suite.cases.find(c=>c.id===selectedCase)?.plan||null,null,2);
           }
@@ -124,11 +163,18 @@
   function renderEditor(){
     editor.replaceChildren();const c=suite?.cases.find(c=>c.id===selectedCase);if(!c)return;
     const h=document.createElement('h3');h.textContent='编辑：'+c.title;editor.append(h);
-    const info=document.createElement('p');info.style.fontSize='12px';info.textContent='文本修改后自动保存。业务步骤、预期或测试数据改变后需重新分析；运行步骤 JSON 校验通过后可直接测试。';editor.append(info);
+    const info=document.createElement('p');info.style.fontSize='12px';info.textContent='文本修改后自动保存。本机保留未保存的测试数据草稿；只修改测试数据无需重新分析。';editor.append(info);
     for(const [field,label,rows] of [['title','标题',1],['precondition','前置条件',3],['test_data','测试数据',3],['steps','业务步骤',5],['expected','预期结果',4]]){
       const l=document.createElement('label');l.textContent=label;const input=rows===1?document.createElement('input'):document.createElement('textarea');
-      if(rows>1)input.rows=rows;input.value=c[field]||'';input.setAttribute('aria-label','编辑用例'+label);
+      const draft=field==='test_data'?readDraft(suite.id,c.id):null;
+      if(rows>1)input.rows=rows;input.value=draft?.value??(c[field]||'');input.setAttribute('aria-label','编辑用例'+label);
       input.oninput=()=>schedule(c.id,field,input.value);input.onblur=()=>flush().catch(fail);editor.append(l,input);
+      if(draft&&draft.base!==(c[field]||'')&&draft.value!==(c[field]||'')){
+        const details=document.createElement('details'),summary=document.createElement('summary'),saved=document.createElement('pre');
+        summary.textContent='测试数据有较新的已保存版本，输入框显示本机草稿';saved.textContent=c[field]||'';
+        details.append(summary,saved,button('保存本机草稿',()=>{schedule(c.id,field,input.value);flush().catch(fail)}));
+        editor.append(details);
+      }
     }
     const technical=document.createElement('details'),summary=document.createElement('summary'),plan=document.createElement('textarea');
     summary.textContent='编辑运行步骤（JSON）';plan.rows=14;plan.value=JSON.stringify(c.plan||null,null,2);plan.dataset.planEditor='true';plan.setAttribute('aria-label','编辑运行步骤JSON');
@@ -139,10 +185,10 @@
     const removeCase=button('删除这条用例',()=>deleteCase(c.id).catch(fail));editor.append(removeCase);
   }
   async function deleteCase(id){
-    await flush();suite=await request('/delete',{id:suite.id,revision:suite.revision,case_id:id});chosen.delete(id);selectedCase=suite.cases[0]?.id||null;activate();renderList();renderEditor();await loadLogs();note('用例已删除并保存');
+    await flush();suite=await request('/delete',{id:suite.id,revision:suite.revision,case_id:id});writeDraft(suite.id,id,null);chosen.delete(id);selectedCase=suite.cases[0]?.id||null;activate();renderList();renderEditor();await loadLogs();note('用例已删除并保存');
   }
   async function deleteGroup(){
-    await flush();await request('/delete',{id:suite.id,revision:suite.revision});suite=null;window.selectedParsedSuite=null;controls.hidden=true;pending.clear();await loadList();
+    await flush();await request('/delete',{id:suite.id,revision:suite.revision});for(const c of suite.cases)writeDraft(suite.id,c.id,null);suite=null;window.selectedParsedSuite=null;controls.hidden=true;pending.clear();await loadList();
   }
   async function runSelected(){
     await flush();if(!chosen.size)throw Error('请至少选择一条用例');activate();
@@ -180,6 +226,7 @@
   const originalGenerate=$('generateExcelAI').onclick;
   $('generateExcelAI').onclick=async function(...args){window.selectedParsedSuite=null;await originalGenerate.apply(this,args);await loadList().catch(fail)};
   window.addEventListener('beforeunload',e=>{if(pending.size||writing||saveError){e.preventDefault();e.returnValue='修改尚未保存'}});
+  window.addEventListener('pagehide',()=>{if(pending.size)drain().catch(fail)});
   window.flushParsedCases=flush;
   window.refreshParsedLibrary=async()=>{
     await flush();const id=suite?.id,selected=new Set(chosen);const rows=await request('');readyOptions(rows);

@@ -301,21 +301,39 @@ def run_job(jid, cfg):
     explorer=None
     captured_pages = set()
     route_reader = None
-    def shot(index, source=None):
-        if not capture_allowed or getattr(explorer,'auth_case_active',False):return False
+    def shot(index, source=None, *, login_evidence=False):
+        if not capture_allowed or (getattr(explorer,'auth_case_active',False) and not login_evidence):return False
         source = source or request('GET', f'/session/{sid}/source')
         nodes = automation.parse_ui(source)
-        if any(n['secure'] for n in nodes):return False
-        if monitor and monitor.sensitive:return False
-        if job['screenshot_policy']!='all' and monitor and not monitor.should_capture(index):return False
         route = route_reader.read() if route_reader else ''
-        if route and re.match(r'^/(?:login|staffLogin)(?:/|$)',route):return False
+        login_route=bool(re.match(r'^/(?:login|staffLogin)(?:/|$)',route or ''))
+        if login_evidence:
+            package=getattr(explorer,'app_package','')
+            if package and not any(n['package']==package for n in nodes):return False
+            if not (login_route or any(n['secure'] for n in nodes) or login_flow.is_login_page(nodes,package)):
+                return False
+        else:
+            if login_route or any(n['secure'] for n in nodes):return False
+            if monitor and monitor.sensitive:return False
+            if job['screenshot_policy']!='all' and monitor and not monitor.should_capture(index):return False
         selected = tuple(n['label'] for n in nodes if n.get('selected'))
         page_key = (route, selected, automation.signature(nodes),index if cfg.get('test_mode')=='cases' else '')
         if page_key in captured_pages:return False
         if platform=='Android' and cfg.get('compact_ui_tree'):
             data=capture_android_png(android_tools()[0],device,lambda args:control.call(lambda:subprocess.run(args,capture_output=True,timeout=15,check=True)))
         else:data = base64.b64decode(request('GET', f'/session/{sid}/screenshot'))
+        if login_evidence:
+            from screenshot_privacy import mask
+            try:
+                current=automation.parse_ui(request('GET',f'/session/{sid}/source'))
+                if automation.signature(current)!=automation.signature(nodes):return False
+                rect=request('GET',f'/session/{sid}/window/rect')
+                if not isinstance(rect,dict) or not rect.get('width') or not rect.get('height'):
+                    return False
+                data=mask(data,nodes,explorer.secrets,rect,require_inputs=True)
+            except (ValueError,OSError):
+                log('登录页截图未保存：无法确认输入框遮挡范围。')
+                return False
         stem = (f'{index:03d}' if isinstance(index,int) else str(index))
         try:
             # 压缩报告截图：整页截图缩到 1080 宽、JPEG 保存，明显缩小报告体积。
@@ -656,6 +674,7 @@ def run_job(jid, cfg):
             return value
         explorer = automation.Explorer(tracked_call,sid,platform,log,capture_state,lambda:job.get('stop_requested',False),secrets,
             shell=(lambda args,d=device: command([android_tools()[0],'-s',d,'shell']+args)) if platform=='Android' else None)
+        explorer.capture_login_page=lambda name:job['screenshots'][-1] if shot(name,login_evidence=True) else None
         explorer.progress_tick=lambda:last_progress.__setitem__(0,time.monotonic())
         explorer.h5_visual_config={'midscene_model':cfg.get('midscene_model') or 'glm-5.3-flashx','region':cfg.get('region','cn')}
 
@@ -735,11 +754,25 @@ def run_job(jid, cfg):
             if CONTEXT.context_timeout is not None:
                 job.update(status='blocked',failure_category='webview_context_timeout',failure_reason=str(CONTEXT.context_timeout))
             return
-        if cfg.get('language',{}).get('phase')=='before_login':job['language']=explorer.switch_language(cfg['language'])
-        auth_planned=cfg.get('test_mode')=='cases' and any(c.get('plan',{}).get('start_state','home')!='home' for c in case_runner.preview(cfg['case_book'],cfg.get('cases',{}),cfg.get('flow_index'))['cases'] if c.get('plan'))
-        if auth_planned:
-            if platform!='Android' or not (cfg.get('source') or cfg.get('pipeline_build_reused') or cfg.get('reuse_test_build')) or not getattr(explorer,'app_package',''):
-                raise ValueError('独立登录测试需使用 Android 源码测试副本，不能重置外部安装包')
+        planned_cases=case_runner.preview(cfg['case_book'],cfg.get('cases',{}),cfg.get('flow_index'))['cases'] if cfg.get('test_mode')=='cases' else []
+        auth_count=sum(case_runner.requires_isolated_login(case) for case in planned_cases)
+        isolated_auth=bool(auth_count and platform=='Android'
+                          and (cfg.get('source') or cfg.get('pipeline_build_reused') or cfg.get('reuse_test_build'))
+                          and getattr(explorer,'app_package',''))
+        app_logout_auth=bool(not isolated_auth and platform=='Android' and getattr(explorer,'app_package','')
+                             and any((case.get('plan') or {}).get('start_state')=='login' for case in planned_cases))
+        auth_planned=isolated_auth or app_logout_auth
+        only_blocked_auth=bool(auth_count and not auth_planned and not cfg.get('ai_generation')
+                               and auth_count==sum(bool(case.get('plan')) for case in planned_cases))
+        if auth_count and not auth_planned:
+            log(f'{auth_count} 条登录类用例缺少 Android 源码测试副本，将逐条标记为受阻；其他已绑定用例照常执行。')
+        if not only_blocked_auth and cfg.get('language',{}).get('phase')=='before_login':
+            job['language']=explorer.switch_language(cfg['language'])
+        if app_logout_auth:
+            import auth_case_setup
+            log('本批先执行登录后用例，再通过 App 内退出登录准备登录类用例。')
+            auth_case_setup.install_app_logout(explorer,login_cfg,log,control.sleep,cfg.get('language'))
+        elif isolated_auth:
             import auth_case_setup
             def reset_login_test_app():
                 package=explorer.app_package
@@ -749,12 +782,17 @@ def run_job(jid, cfg):
                 explorer.call('POST',explorer.base+'/appium/device/activate_app',{'appId':package})
             auth_case_setup.install(explorer,login_cfg,reset_login_test_app,log,control.sleep,cfg.get('language'))
         try:
-            job['login'] = {'status':'deferred','reason':'按用例分别准备登录前或登录后状态'} if auth_planned else explorer.login(login_cfg)
+            if auth_planned:
+                job['login']={'status':'deferred','reason':'按用例分别准备登录前或登录后状态'}
+            elif only_blocked_auth:
+                job['login']={'status':'not_requested','reason':case_runner.ISOLATED_LOGIN_REQUIRED}
+            else:
+                job['login']=explorer.login(login_cfg)
         except automation.LoginBlocked:raise
         except Exception as e:
             if getattr(explorer,'login_timeout_diagnostic',None):job['login_diagnostic']=explorer.login_timeout_diagnostic
             raise automation.LoginBlocked('登录未完成，请检查登录控件或账号配置：'+automation.redact(e,secrets)) from e
-        if not auth_planned:
+        if not auth_planned and not only_blocked_auth:
             login_flow.install_session_recovery(explorer,login_cfg,control.sleep,lambda event:job.setdefault('login_recoveries',[]).append(event))
         explorer.allow_source_recovery=job.get('login',{}).get('status')=='confirmed'
         explorer.recovery_events=[]
@@ -768,8 +806,8 @@ def run_job(jid, cfg):
         if job.get('login',{}).get('status')=='confirmed':
             log('等待登录后的业务页面就绪，最长 90 秒。')
             login_flow.wait_post_login(explorer,control.sleep)
-        control.sleep(3)
-        if not auth_planned and not cfg.get('cases',{}).get('start_from_current'):
+        if not only_blocked_auth:control.sleep(3)
+        if not auth_planned and not only_blocked_auth and not cfg.get('cases',{}).get('start_from_current'):
             if cfg.get('test_mode') == 'ai_live':
                 # The live loop identifies actual overlays before deciding actions,
                 # and can recover a failed native tree through Midscene/ADB.
@@ -786,10 +824,10 @@ def run_job(jid, cfg):
         if cfg.get('pipeline_id') and platform=='Android':
             catalog=language_tests.load_runtime_aliases(explorer)
             if catalog:job['runtime_language_catalog']=catalog
-        if not auth_planned and cfg.get('language') and cfg['language'].get('phase','after_login')=='after_login':job['language']=explorer.switch_language(cfg['language'])
-        if cfg.get('language') and cfg.get('pipeline_id') and platform=='Android':
+        if not auth_planned and not only_blocked_auth and cfg.get('language') and cfg['language'].get('phase','after_login')=='after_login':job['language']=explorer.switch_language(cfg['language'])
+        if not only_blocked_auth and cfg.get('language') and cfg.get('pipeline_id') and platform=='Android':
             job['language']=language_tests.verify_persisted_language(explorer,cfg['language'])
-        if cfg.get('language') and not auth_planned:
+        if cfg.get('language') and not auth_planned and not only_blocked_auth:
             capture_state('language-switched',explorer.source())
         if cfg.get('test_mode')=='cases':
             def case_capture(name,source):

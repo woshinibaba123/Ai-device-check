@@ -5,6 +5,78 @@ from xml.etree import ElementTree as ET
 import automation,case_runner,case_workbook,popup_handler
 
 class CaseRunRegressions(unittest.TestCase):
+    def test_registration_confirm_waits_for_transition_without_repeating_click(self):
+        from unittest.mock import Mock
+        web=Mock()
+        web.js.side_effect=['machine','machine','location_permission']
+        with patch.object(case_runner.hybrid_webview,'WebView') as factory:
+            factory.return_value.__enter__.return_value=web
+            result=case_runner.advance_registration_machine(Mock(),5,lambda:False,lambda _:None)
+        self.assertEqual(result,'location_permission')
+        web.perform.assert_called_once()
+
+    def test_staff_agreement_checks_selected_state_after_one_tap(self):
+        from unittest.mock import Mock
+        checkbox={'id':'staff-login-agreement','checked':False,'selected':False}
+        explorer=Mock()
+        case_runner.check_staff_agreement(explorer,[checkbox],lambda:[{**checkbox,'checked':True}])
+        explorer.tap.assert_called_once_with(checkbox)
+
+    def test_business_case_attaches_masked_login_evidence_without_tapping_login(self):
+        from unittest.mock import Mock
+        xml='<hierarchy><node package="com.example" class="android.widget.EditText" password="true"/></hierarchy>'
+        explorer=automation.Explorer(lambda *a:None,'s','Android',lambda _:None,lambda *a:None)
+        explorer.app_package='com.example'
+        explorer.settled_source=Mock(return_value=xml)
+        explorer.capture_login_page=Mock(return_value='/reports/run/login-failure.jpg')
+        explorer.tap=Mock()
+        plan={'steps':[{'action':'tap','value':'我的'},{'action':'assert','value':'设置'}]}
+        case={'id':'c','sheet':'S','row':1,'title':'设置','group':'手机 App','priority':'P0',
+              'precondition':'','mobile':True,'steps':'点击我的','expected':'设置','plan_text':json.dumps(plan)}
+        rows=case_runner.run(explorer,{'cases':[case]},{'evidence_policy':'assertions'},
+                             lambda _:None,lambda *a:None,lambda _:None,lambda:False,lambda _:None)
+        self.assertEqual(rows[0]['result'],'blocked')
+        self.assertEqual(rows[0]['screenshots'],['/reports/run/login-failure.jpg'])
+        explorer.tap.assert_not_called()
+
+    def test_registration_wait_observes_refill_and_rejects_wrong_robot_number(self):
+        empty='<hierarchy><node class="android.widget.EditText" resource-id="register-robot-number"/></hierarchy>'
+        filled=empty.replace('/>', ' text="TEST-1234"/>')
+        frames=iter(['<hierarchy/>',empty,filled])
+        case_runner.wait_robot_number(lambda:next(frames),5,lambda:False,lambda _:None,'TEST-1234')
+        with self.assertRaisesRegex(AssertionError,'机编不一致'):
+            case_runner.wait_robot_number(lambda:filled,5,lambda:False,lambda _:None,'TEST-5678')
+
+    def test_address_list_recovery_accepts_id_plans_without_search(self):
+        import address_case_execution
+        plan={'requires':[],'steps':[{'action':'tap','by':'id','value':'mine-tab'},
+                                    {'action':'tap','by':'id','value':'store-address-manage'},
+                                    {'action':'web_assert','by':'css','value':'[data-testid="store-address-manage"]'}]}
+        self.assertTrue(address_case_execution.can_resume_at_address_list(plan))
+        self.assertFalse(address_case_execution.can_resume_at_address_list({
+            **plan,'steps':plan['steps']+[{'action':'assert_location_prompt','enabled':False}]}))
+
+    def test_location_prompt_is_verified_before_automatic_permission_handling(self):
+        page='<hierarchy><node package="com.example" text="修改地址" clickable="true"/></hierarchy>'
+        prompt=('<hierarchy><node package="com.android.permissioncontroller" text="允许此应用获取位置信息吗？"/>'
+                '<node package="com.android.permissioncontroller" text="使用应用时允许" clickable="true"/></hierarchy>')
+        explorer=automation.Explorer(lambda *a:None,'s','Android',lambda _:None,lambda *a:None)
+        explorer.app_package='com.example'
+        current=[page];taps=[]
+        def tap(node):
+            taps.append(node['label']);current[0]=prompt
+        plan={'requires':[{'action':'assert','value':'修改地址'}],'steps':[{'action':'assert_location_prompt','enabled':False},
+                       {'action':'tap','value':'修改地址'},
+                       {'action':'assert_location_prompt','enabled':True}]}
+        case={'id':'c','sheet':'S','row':1,'title':'定位','group':'手机 App','priority':'P0',
+              'precondition':'','mobile':True,'steps':'修改地址','expected':'弹出定位申请','plan_text':json.dumps(plan)}
+        with patch.object(explorer,'settled_source',side_effect=lambda:current[0]),patch.object(explorer,'tap',side_effect=tap):
+            results=case_runner.run(explorer,{'cases':[case]},{'evidence_policy':'assertions','start_from_current':True},
+                                    lambda _:None,lambda *a:None,lambda _:None,lambda:False,lambda _:None)
+        self.assertEqual(results[0]['result'],'pass',results)
+        self.assertEqual(taps,['修改地址'])
+        self.assertEqual([s['prompt_present'] for s in results[0]['steps'] if 'prompt_present' in s],[False,True])
+
     def test_system_location_permission_precedes_app_ownership(self):
         permission='<hierarchy><node class="android.widget.Button" package="com.android.permissioncontroller" resource-id="com.android.permissioncontroller:id/permission_allow_foreground_only_button" text="使用应用时允许" clickable="true"/></hierarchy>'
         home='<hierarchy><node class="android.widget.Button" package="com.example" text="首页" clickable="true"/><node class="android.widget.Button" package="com.example" text="Ready" clickable="true"/></hierarchy>'
@@ -15,6 +87,21 @@ class CaseRunRegressions(unittest.TestCase):
         with patch.object(e,'settled_source',side_effect=lambda:current[0]),patch.object(e,'tap',side_effect=tap):
             r=case_runner.run(e,{'cases':[case]},{'evidence_policy':'assertions'},lambda _:None,lambda *a:None,lambda _:None,lambda:False,lambda _:None)
         self.assertEqual(taps[0],'使用应用时允许');self.assertEqual(r[0]['result'],'pass')
+
+    def test_batch_does_not_repeat_reopen_when_last_reopen_found_no_entry(self):
+        from unittest.mock import Mock
+        explorer=automation.Explorer(lambda *a:None,'s','Android',lambda _:None,lambda *a:None)
+        explorer.app_package='com.example'
+        explorer.call=Mock()
+        explorer.settled_source=Mock(return_value='<hierarchy><node package="com.other" text="桌面"/></hierarchy>')
+        plan={'steps':[{'action':'tap','value':'我的'},{'action':'assert','value':'Ready'}]}
+        case={'id':'a','sheet':'S','row':1,'title':'入口','group':'手机 App','priority':'P0',
+              'precondition':'','mobile':True,'steps':'我的','expected':'Ready','plan_text':json.dumps(plan)}
+        rows=case_runner.run(explorer,{'cases':[case,{**case,'id':'b','row':2}]},{'evidence_policy':'assertions'},
+                             lambda _:None,lambda *a:None,lambda _:None,lambda:False,lambda _:None)
+        self.assertEqual([r['result'] for r in rows],['blocked','blocked'])
+        self.assertEqual(sum(c.args[1].endswith('/terminate_app') for c in explorer.call.call_args_list),1)
+        self.assertIn('跳过重复重开',rows[1]['reason'])
     def test_observation_does_not_hide_wrong_foreground_app(self):
         import excel_execution_policy
         xml='<hierarchy><node class="android.widget.Button" package="com.other" text="Ready" clickable="true"/></hierarchy>'

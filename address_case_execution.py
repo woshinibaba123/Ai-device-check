@@ -58,6 +58,15 @@ def starts_at_address_list(plan):
                 (xpath_literal(steps[2]['text']) in s['value'] or
                  '"'+steps[2]['text']+'"' in s['value']) for s in steps[3:]))
 
+def can_resume_at_address_list(plan):
+    from address_selectors import NATIVE, for_device
+    steps=plan['steps']
+    return (not plan['requires'] and len(steps)>2
+            and [(s['action'],s.get('by'),s.get('value')) for s in map(for_device,steps[:2])]
+            == [('tap','id',NATIVE[label]) for _,label in ADDRESS_LIST_NAV]
+            and not any(s['action']=='assert_location_prompt' and s['enabled'] is False
+                        for s in steps))
+
 
 def execution_plan(case, plan):
     title=case.get('title','')
