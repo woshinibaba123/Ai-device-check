@@ -8,7 +8,7 @@ if not exist ".runtime\desktop-venv\Scripts\python.exe" (
 )
 .runtime\desktop-venv\Scripts\python.exe -m pip install -r desktop\requirements.txt
 if errorlevel 1 exit /b 1
-.runtime\desktop-venv\Scripts\python.exe desktop\build.py
+.runtime\desktop-venv\Scripts\python.exe desktop\build.py --with-cloud-read-access
 if errorlevel 1 exit /b 1
 set "DEVICECHECK_ISCC=%ProgramFiles(x86)%\Inno Setup 6\ISCC.exe"
 if not exist "%DEVICECHECK_ISCC%" (

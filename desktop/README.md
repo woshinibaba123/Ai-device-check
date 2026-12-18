@@ -13,9 +13,11 @@ python3 -m venv .runtime/desktop-venv
 .runtime/desktop-venv/bin/python desktop/build.py
 ```
 
-Windows 可安装 Python 3.12 和 Inno Setup 6 后双击 `desktop/构建Windows安装包.cmd`，或按下列路径规则手动构建。Windows 将python3替换为 `py -3.12`，虚拟环境Python路径替换为 `.runtime\desktop-venv\Scripts\python.exe`。
+Windows 内部构建包解压后，安装 64 位 Python 3.12 和 Inno Setup 6，再双击 `desktop/构建Windows安装包.cmd`。脚本使用构建包预置的只读配置生成安装程序。手动构建时，将 `python3` 替换为 `py -3.12`，虚拟环境 Python 路径替换为 `.runtime\desktop-venv\Scripts\python.exe`。
 
 Mac输出 `dist/desktop/巡测.app`；Windows输出 `dist/desktop/DeviceCheck/DeviceCheck.exe`，再用Inno Setup编译 `desktop/DeviceCheck.iss` 生成用户级安装程序。
+
+公司内部分发时，在目标系统上运行 `desktop/build.py --with-cloud-read-access`，再从本次构建输出生成安装包。构建会读取本机已配置的云端用例库只读令牌，并要求服务地址与 `cloud-defaults.json` 一致。公开安装包使用默认构建命令，由使用者配置云端访问。
 
 GitHub Actions 的 Desktop installers 工作流在Windows和Mac分别原生构建，输出可下载的安装包。工作流尚未在远端运行；本机不能验证Windows原生DLL、凭据管理器或模拟器行为。产物未签名；正式分发前需要Windows代码签名及Mac开发者签名、公证。不能将Mac构建产物改后缀当成Windows程序。
 
