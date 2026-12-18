@@ -2,6 +2,7 @@
 import host_runtime
 import uia_health
 import socket
+from copy import deepcopy
 import json, os, re, shutil, subprocess, sys, threading, time, uuid, urllib.request, urllib.error, urllib.parse
 import cancellation
 import runtime_health
@@ -264,6 +265,28 @@ def capture_android_png(adb, device, runner):
     return data
 
 
+def resolve_module_accounts(login,module_accounts):
+    """校验「模块→账号」映射，并从钥匙串解析每个账号的密码。
+
+    返回 {账号: 登录配置} 覆盖表；无需切换账号时返回 None。密码只存在于
+    任务内存配置中，不写入报告或日志。"""
+    if not module_accounts:return None
+    if not isinstance(module_accounts,dict) or not module_accounts or len(module_accounts)>30 or any(
+        not isinstance(k,str) or not k.strip() or len(k)>200 or not isinstance(v,str) or not v.strip() or len(v)>1024
+        for k,v in module_accounts.items()):raise ValueError('模块账号配置无效')
+    if not isinstance(login,dict) or not login.get('enabled'):raise ValueError('按模块指定账号前，请先启用自动登录并填写默认测试账号')
+    accounts={}
+    for module,account in module_accounts.items():
+        if account in accounts:continue
+        per=dict(login);per['account']=account
+        stored=login.get('password') if account==login.get('account') else None
+        stored=stored or login_credential_store.read(account)
+        if not stored:raise ValueError('模块「'+module.strip()[:80]+'」的账号尚未保存密码，请先在「测试账号」里保存')
+        per['password']=stored
+        accounts[account]=per
+    return accounts or None
+
+
 def run_job(jid, cfg):
     cfg.setdefault('test_mode','manual')
     if cfg.get('live_updates'):
@@ -284,6 +307,8 @@ def run_job(jid, cfg):
     sid = None
     login_cfg = cfg.get('login', {})
     secrets = [cfg['module_parameters'][s['parameter']] for s in cfg.get('module_script',{}).get('steps',[]) if s['action']=='input'] + [login_cfg.get('account',''), login_cfg.get('password','')]+form_runner.values(cfg.get('explore',{}).get('form',{}))
+    secrets.extend(value for spec in cfg.get('account_logins',{}).values()
+                   for value in (spec.get('account'),spec.get('password')) if value)
     capture_allowed = not login_cfg.get('enabled',False)
     staged_project = None
     probe_name = cfg.get('login_probe')
@@ -373,7 +398,7 @@ def run_job(jid, cfg):
                 installed=command([adb,'-s',device,'shell','pm','path',package])
                 if installed['ok'] and 'package:' in installed['output']:
                     cfg=dict(cfg,execution_mode='installed',bundle=package,source='',app='')
-                    cfg['login']=dict(cfg.get('login',{}),enabled=False)
+                    cfg['login']=dict(cfg.get('login',{}),enabled=False) if not cfg.get('module_accounts') else cfg['login']
                     for field in execution_profile.OBSERVERS:cfg.pop(field,None)
                     cfg.pop('pipeline_build_reused',None)
                     cfg.pop('reuse_test_build',None)
@@ -761,14 +786,33 @@ def run_job(jid, cfg):
                           and getattr(explorer,'app_package',''))
         app_logout_auth=bool(not isolated_auth and platform=='Android' and getattr(explorer,'app_package','')
                              and any((case.get('plan') or {}).get('start_state')=='login' for case in planned_cases))
-        auth_planned=isolated_auth or app_logout_auth
+        module_accounts=cfg.get('module_accounts') if isinstance(cfg.get('module_accounts'),dict) else None
+        account_logins=cfg.get('account_logins') if isinstance(cfg.get('account_logins'),dict) else None
+        module_auth=bool(module_accounts and account_logins and platform=='Android' and getattr(explorer,'app_package',''))
+        if module_accounts and not module_auth:
+            raise ValueError('按模块切换账号需要 Android App 包名和可用的登录配置')
+        auth_planned=isolated_auth or app_logout_auth or module_auth
         only_blocked_auth=bool(auth_count and not auth_planned and not cfg.get('ai_generation')
                                and auth_count==sum(bool(case.get('plan')) for case in planned_cases))
         if auth_count and not auth_planned:
             log(f'{auth_count} 条登录类用例缺少 Android 源码测试副本，将逐条标记为受阻；其他已绑定用例照常执行。')
         if not only_blocked_auth and cfg.get('language',{}).get('phase')=='before_login':
             job['language']=explorer.switch_language(cfg['language'])
-        if app_logout_auth:
+        if module_auth:
+            log('本批优先使用当前会话检查用例入口，入口缺失时使用模块关联账号重试。')
+        if module_auth and isolated_auth:
+            import auth_case_setup
+            def reset_login_test_app():
+                package=explorer.app_package
+                explorer.call('POST',explorer.base+'/appium/device/terminate_app',{'appId':package})
+                outcome=command([android_tools()[0],'-s',device,'shell','pm','clear',package])
+                if not outcome['ok'] or 'Success' not in outcome['output']:raise automation.LoginBlocked('无法初始化当前源码测试副本，未继续执行')
+                explorer.call('POST',explorer.base+'/appium/device/activate_app',{'appId':package})
+            auth_case_setup.install(explorer,login_cfg,reset_login_test_app,log,control.sleep,cfg.get('language'),account_logins)
+        elif module_auth:
+            import auth_case_setup
+            auth_case_setup.install_app_logout(explorer,login_cfg,log,control.sleep,cfg.get('language'),account_logins)
+        elif app_logout_auth:
             import auth_case_setup
             log('本批先执行登录后用例，再通过 App 内退出登录准备登录类用例。')
             auth_case_setup.install_app_logout(explorer,login_cfg,log,control.sleep,cfg.get('language'))
@@ -783,7 +827,7 @@ def run_job(jid, cfg):
             auth_case_setup.install(explorer,login_cfg,reset_login_test_app,log,control.sleep,cfg.get('language'))
         try:
             if auth_planned:
-                job['login']={'status':'deferred','reason':'按用例分别准备登录前或登录后状态'}
+                job['login']={'status':'deferred','reason':('优先检查当前会话的用例入口' if module_auth else '按用例分别准备登录前或登录后状态')}
             elif only_blocked_auth:
                 job['login']={'status':'not_requested','reason':case_runner.ISOLATED_LOGIN_REQUIRED}
             else:
@@ -1031,6 +1075,21 @@ def stream_case_run(explorer, generation, cfg, log, capture, progress, stopped, 
     return results
 
 
+def queue_test_job(jid, target, label, batch, round_number, rounds):
+    job = {
+        'id': jid, 'batch': batch, 'label': label, 'status': 'queued',
+        'device': target['device'], 'platform': target['platform'],
+        'language': ({k: target['language'][k] for k in ('code', 'name')}
+                     if target.get('language') else None),
+        'logs': [], 'screenshots': [], 'started': time.strftime('%Y-%m-%d %H:%M:%S'),
+    }
+    if rounds != 1:
+        round_label = str(round_number) if rounds == 0 else f'{round_number}/{rounds}'
+        job.update(label=f'{label} · 第 {round_label} 轮', target_label=label,
+                   test_round=round_number, test_rounds=rounds)
+    JOBS[jid] = job
+
+
 def run_batch(entries):
     try:
         try:
@@ -1051,16 +1110,32 @@ def run_batch(entries):
 
 def _run_batch(entries):
     artifacts = {}
-    for jid, cfg in entries:
-        if JOBS[jid].get('stop_requested'):
-            with LOCK:
-                JOBS[jid]['status']='stopped'
-                JOBS[jid]['logs'].append('本批次已停止，未执行此目标。')
-                JOBS[jid]['finished']=time.strftime('%Y-%m-%d %H:%M:%S')
+    repeat_targets = []
+    if entries and JOBS[entries[0][0]].get('test_rounds') == 0:
+        repeat_targets = [(cfg, JOBS[jid]['target_label']) for jid, cfg in entries]
+    for index, (jid, cfg) in enumerate(entries, 1):
+        with LOCK:
+            job = JOBS[jid]
+            stopped = job.get('stop_requested')
+            if stopped:
+                job['status'] = 'stopped'
+                job['logs'].append('本批次已停止，未执行此目标。')
+                job['finished'] = time.strftime('%Y-%m-%d %H:%M:%S')
+            else:
+                job['status'] = 'running'
+                # Keep the next round queued while the current round's last job runs.
+                # A stop request can then cancel it under the same lock.
+                if repeat_targets and index % len(repeat_targets) == 0:
+                    for target, label in repeat_targets:
+                        next_id = uuid.uuid4().hex[:12]
+                        queue_test_job(next_id, target, label, job['batch'], job['test_round'] + 1, 0)
+                        entries.append((next_id, target))
+        if stopped:
             folder=ROOT/'reports'/jid;folder.mkdir(parents=True,exist_ok=True)
-            (folder/'report.json').write_text(json.dumps(JOBS[jid],ensure_ascii=False,indent=2))
+            (folder/'report.json').write_text(json.dumps(job,ensure_ascii=False,indent=2))
             continue
-        with LOCK: JOBS[jid]['status'] = 'running'
+        if job.get('test_rounds', 1) != 1:
+            cfg = deepcopy(cfg)
         platform = cfg['platform']
         if cfg.get('source') and platform in artifacts:
             cfg = dict(cfg, business_source=cfg.get('source',''), source='', app=artifacts[platform]['app'],login_probe=artifacts[platform].get('login_probe'), source_plan=artifacts[platform].get('source_plan'),route_tracking=artifacts[platform].get('route_tracking'),http_manifest=artifacts[platform].get('http_manifest'),web_manifest=artifacts[platform].get('web_manifest'),flow_index=artifacts[platform].get('flow_index'))
@@ -1109,7 +1184,12 @@ class Handler(BaseHTTPRequestHandler):
             try:return self.send_json({'events':parsed_cases.Store(ROOT/'.runtime/parsed-case-library').logs(self.path.rsplit('/',1)[-1])})
             except ValueError as error:return self.send_json({'error':str(error)},400)
         if self.path.startswith('/api/parsed-cases/'):
-            try:return self.send_json(parsed_cases.Store(ROOT/'.runtime/parsed-case-library').get(self.path.rsplit('/',1)[-1]))
+            try:
+                store=parsed_cases.Store(ROOT/'.runtime/parsed-case-library')
+                identifier=self.path.rsplit('/',1)[-1]
+                suite=store.ensure_modules(identifier)
+                for row in suite['cases']:row['module_group']=parsed_cases.module_group(row.get('module'))
+                return self.send_json(suite)
             except ValueError as error:return self.send_json({'error':str(error)},404)
         if self.path=='/api/preset-flows':return self.send_json(preset_flows.catalog())
         if self.path=='/api/module-scripts':return self.send_json(module_scripts.listing(ROOT))
@@ -1205,6 +1285,9 @@ class Handler(BaseHTTPRequestHandler):
                 except parsed_cases.Conflict as error:return self.send_json({'error':str(error)},409)
             if self.path=='/api/module-scripts':return self.send_json(module_scripts.save(ROOT,cfg,cfg.get('run_id'),cfg.get('confirmed')),201)
             if self.path in ('/api/run','/api/batch'):
+                rounds = cfg.pop('test_rounds', 1)
+                if type(rounds) is not int or not 0 <= rounds <= 100:
+                    raise ValueError('测试轮数须为 0～100 的整数，0 表示无限循环')
                 cfg.pop('module_script',None)
                 if cfg.get('module_id') or cfg.get('module_draft') is not None:module_scripts.prepare(ROOT,cfg)
             if self.path=='/api/execution/preview':
@@ -1314,6 +1397,23 @@ class Handler(BaseHTTPRequestHandler):
             login=cfg.get('login',{})
             if not isinstance(login,dict):raise ValueError('登录配置无效')
             login_credential_store.resolve(login)
+            module_accounts=cfg['cases'].get('module_accounts') if isinstance(cfg.get('cases'),dict) else None
+            if isinstance(module_accounts,dict) and cfg.get('case_book',{}).get('parsed_suite_id'):
+                modules={c.get('module') for c in cfg['case_book']['cases']}
+                module_accounts={k:v for k,v in module_accounts.items() if k in modules}
+                cfg['cases']['module_accounts']=module_accounts
+                if module_accounts and not login.get('enabled') and modules<=module_accounts.keys():
+                    account=next(iter(module_accounts.values()))
+                    if not isinstance(account,str) or not account.strip():raise ValueError('模块账号配置无效')
+                    login=cfg['login']={'enabled':True,'account':account,'flow':'keenon_china',
+                                        'verification':'ui','success':{'by':'builtin_home','value':'keenon_root_navigation'}}
+            if module_accounts and language_workflow.applies(cfg.get('case_book',{})):raise ValueError('语言完整回归暂不支持按模块指定账号')
+            account_logins=resolve_module_accounts(login,module_accounts)
+            if account_logins and not login.get('password'):
+                login['password']=account_logins[login['account']]['password']
+            if account_logins:
+                cfg['module_accounts']=dict(module_accounts)
+                cfg['account_logins']=account_logins
             if login.get('enabled'):
                 if not all(isinstance(login.get(k),str) and 0<len(login[k])<=1024 for k in ('account','password')):raise ValueError('请填写有效的测试账号和密码')
                 if login.get('flow') not in (None,'custom','keenon_china'):raise ValueError('未知登录流程')
@@ -1372,7 +1472,12 @@ class Handler(BaseHTTPRequestHandler):
                         label = phone['name']+' · iOS 真机'
                 jid = uuid.uuid4().hex[:12]
                 entries.append((jid,target, label))
+            if module_accounts and any(target['platform']!='Android' for _,target,_ in entries):
+                raise ValueError('按模块切换账号当前仅支持 Android')
             entries=language_tests.expand(entries,cfg.get('languages',{}))
+            jobs_per_round = len(entries)
+            if jobs_per_round * rounds > 300:
+                raise ValueError('每批最多执行 300 个任务，请减少测试轮数、设备或语言')
             problems = []
             for jid,target,label in entries:
                 if target.get('profile'):
@@ -1381,6 +1486,12 @@ class Handler(BaseHTTPRequestHandler):
             try: request('GET','/status')
             except Exception: problems.append('Appium 未就绪：请先配置 Appium 与平台驱动（桌面版运行自动化环境配置）。')
             if problems: return self.send_json({'error':'测试未开始，启动前检查发现：\n'+'\n'.join(problems)},400)
+            additional_entries = [
+                (uuid.uuid4().hex[:12], target, label)
+                for _ in range(rounds - 1)
+                for _, target, label in entries
+            ]
+            entries.extend(additional_entries)
             with LOCK:
                 pipeline_id=cfg.get('pipeline_id')
                 if pipeline_id and not language_pipeline.owns(pipeline_id):raise ValueError('语言接力标识已失效')
@@ -1391,15 +1502,18 @@ class Handler(BaseHTTPRequestHandler):
                     else:message='请等待当前批量队列和资源清理完成（执行中 %d 个，排队 %d 个）'%(sum(j['status']=='running' for j in busy),sum(j['status']=='queued' for j in busy))
                     return self.send_json({'error':message},409)
                 # Keep previous runs for comparison; starting a run is not a retention policy.
-                for jid,target,label in entries:
-                    JOBS[jid] = {'language':({k:target['language'][k] for k in ('code','name')} if target.get('language') else None),'id':jid,'batch':batch,'label':label,'status':'queued','device':target['device'],'platform':target['platform'],'logs':[],'screenshots':[],'started':time.strftime('%Y-%m-%d %H:%M:%S')}
+                for index, (jid,target,label) in enumerate(entries):
+                    round_number = index // jobs_per_round + 1
+                    queue_test_job(jid, target, label, batch, round_number, rounds)
                 BATCH_RUNNING.set()
             threading.Thread(target=run_batch,args=([(jid,target) for jid,target,label in entries],),daemon=True).start()
             if cfg.get('case_book',{}).get('parsed_suite_id'):
                 try:
                     store=parsed_cases.Store(ROOT/'.runtime/parsed-case-library')
                     suite=store.get(cfg['case_book']['parsed_suite_id'])
-                    store.record(suite,'test_queued','测试已加入队列，共 '+str(len(entries))+' 个设备目标',count=len(cfg['case_book']['cases']),batch_id=batch)
+                    schedule = (f'无限循环，首轮 {jobs_per_round} 个任务' if rounds == 0
+                                else f'共 {rounds} 轮 / {len(entries)} 个任务')
+                    store.record(suite,'test_queued',f'测试已加入队列，{schedule}',count=len(cfg['case_book']['cases']),batch_id=batch)
                 except (OSError,ValueError):pass
             self.send_json({'id':batch,'count':len(entries)})
         except Exception as e:

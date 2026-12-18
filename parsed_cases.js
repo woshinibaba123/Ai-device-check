@@ -38,7 +38,77 @@
   const open=button('已解析用例',()=>{showWorkspace('config');card.scrollIntoView({behavior:'smooth',block:'start'});loadList().catch(fail)});
   open.id='parsedLibraryEntry';
   excelEntryButton.after(open);
-  let suite=null,selectedCase=null,chosen=new Set(),pending=new Map(),timer=null,queue=Promise.resolve(),saveError=null,writing=0;
+  let suite=null,selectedCase=null,chosen=new Set(),pending=new Map(),timer=null,queue=Promise.resolve(),saveError=null,writing=0,moduleAccounts={};
+  const ACCOUNT_LIST_KEY='devicecheck-module-accounts';
+  const moduleOf=c=>/^(门店管理|门店地址管理|门店信息管理|门头照)/.test((c.module||'').split('|').at(-1).trim())?'门店管理':c.module||'未分类';
+  const legacyStoreAccounts=()=>new Set(suite.cases.filter(c=>moduleOf(c)==='门店管理').map(c=>moduleAccounts[c.module]).filter(Boolean));
+  const storeAccountConflict=()=>!moduleAccounts['门店管理']&&legacyStoreAccounts().size>1;
+  function migrateModuleAccounts(){
+    if(moduleAccounts['门店管理'])return;
+    const legacy=legacyStoreAccounts();
+    if(legacy.size===1){moduleAccounts['门店管理']=[...legacy][0];persistModuleAccounts();}
+  }
+
+  const readAccounts=()=>{try{const v=JSON.parse(localStorage.getItem(ACCOUNT_LIST_KEY));return Array.isArray(v)?v.filter(x=>typeof x==='string'&&x):[]}catch{return[]}};
+  const writeAccounts=list=>{try{localStorage.setItem(ACCOUNT_LIST_KEY,JSON.stringify(list))}catch{}};
+  const DEFAULT_ACCOUNT_KEY='devicecheck-parsed-default-account';
+  function defaultAccount(){
+    try{
+      const value=localStorage.getItem(DEFAULT_ACCOUNT_KEY);
+      return readAccounts().includes(value)?value:'';
+    }catch{return ''}
+  }
+  const loadModuleAccounts=()=>{try{const v=JSON.parse(localStorage.getItem('devicecheck-module-accounts:'+(suite?.id||'')));return v&&typeof v==='object'&&!Array.isArray(v)?v:{}}catch{return{}}};
+  const persistModuleAccounts=()=>{try{localStorage.setItem('devicecheck-module-accounts:'+(suite?.id||''),JSON.stringify(moduleAccounts))}catch{}};
+  const accountPanel=document.createElement('details');accountPanel.className='parsed-account-panel';
+  const accountSummary=document.createElement('summary');accountSummary.textContent='测试账号（按模块分配用）';
+  const accountHint=document.createElement('p');accountHint.className='parsed-account-hint';
+  accountHint.textContent='模块可以单独指定账号，其余模块使用此处的默认账号。换账号时先退出再登录，密码保存在本机凭据库。';
+  const accountName=document.createElement('input');accountName.placeholder='测试账号';accountName.setAttribute('aria-label','新增测试账号');
+  const accountPassword=document.createElement('input');accountPassword.type='password';accountPassword.placeholder='密码（存入钥匙串）';accountPassword.setAttribute('aria-label','新增测试账号密码');
+  const saveAccountButton=button('保存账号',()=>saveAccount().catch(fail));
+  const accountForm=document.createElement('div');accountForm.className='parsed-account-form';
+  accountForm.append(accountName,accountPassword,saveAccountButton);
+  const accountList=document.createElement('div');
+  accountPanel.append(accountSummary,accountHint,accountForm,accountList);
+  caseSidebar.prepend(accountPanel);
+  function renderAccountList(){
+    accountList.replaceChildren();
+    const accounts=readAccounts();
+    if(!accounts.length){const p=document.createElement('p');p.className='parsed-account-empty';p.textContent='还没有保存过的账号。也可以在上方「登录」设置里保存第一个账号。';accountList.append(p);return}
+    for(const account of accounts){
+      const row=document.createElement('div');row.className='parsed-account-row';
+      const name=document.createElement('span');name.textContent=account;name.title=account;
+      const isDefault=account===defaultAccount();
+      const setDefault=button('设为默认',()=>{
+        try{localStorage.setItem(DEFAULT_ACCOUNT_KEY,account)}catch{fail(Error('未能保存默认账号'));return}
+        renderAccountList();renderList();note('已设置默认测试账号');
+      });
+      setDefault.setAttribute('aria-label','将 '+account+' 设为默认账号');
+      const badge=document.createElement('small');badge.className='parsed-account-default';badge.textContent='默认账号';
+      const remove=button('删除',async()=>{
+        try{
+          const r=await fetch('/api/login/credentials',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({operation:'delete',account})});
+          if(!r.ok)throw Error((await r.json()).error||'账号删除失败');
+        }catch(e){fail(e);return}
+        if(account===defaultAccount()){try{localStorage.removeItem(DEFAULT_ACCOUNT_KEY)}catch{}}
+        writeAccounts(readAccounts().filter(a=>a!==account));
+        for(const [m,a] of Object.entries(moduleAccounts))if(a===account)delete moduleAccounts[m];
+        persistModuleAccounts();renderAccountList();renderList();note('已删除账号 '+account+' 及其钥匙串密码');
+      });
+      row.append(name,isDefault?badge:setDefault,remove);accountList.append(row);
+    }
+  }
+  async function saveAccount(){
+    const account=accountName.value.trim(),password=accountPassword.value;
+    if(!account)throw Error('请输入要保存的测试账号');
+    if(!password)throw Error('请输入该账号的密码，密码只保存在本机钥匙串');
+    const r=await fetch('/api/login/credentials',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({operation:'save',account,password})});
+    const data=await r.json();if(!r.ok)throw Error(data.error||'账号密码保存失败');
+    const list=readAccounts();if(!list.includes(account))list.push(account);
+    writeAccounts(list);accountName.value='';accountPassword.value='';
+    renderAccountList();renderList();note('账号已保存，可在各模块组右侧选择');
+  }
   const draftKey=(suiteId,caseId)=>'devicecheck-test-data-draft:'+suiteId+':'+caseId;
   function readDraft(suiteId,caseId){
     try{
@@ -71,7 +141,12 @@
   }
   function activate(){
     if(!suite)return;
-    window.selectedParsedSuite={id:suite.id,revision:suite.revision,case_ids:[...chosen]};
+    const mapping={}, fallback=defaultAccount();
+    for(const c of suite.cases)if(chosen.has(c.id)){
+      const module=moduleOf(c), account=moduleAccounts[module]||fallback;
+      if(account)mapping[module]=account;
+    }
+    window.selectedParsedSuite={id:suite.id,revision:suite.revision,case_ids:[...chosen],module_accounts:mapping,default_account:fallback};
     try{localStorage.setItem('devicecheck-parsed-suite',suite.id)}catch{}
   }
   function readyOptions(rows){
@@ -88,7 +163,7 @@
     return rows;
   }
   async function loadSuite(id){
-    await flush();suite=await request('/'+encodeURIComponent(id));groups.value=id;selectedCase=suite.cases[0]?.id||null;
+    await flush();suite=await request('/'+encodeURIComponent(id));groups.value=id;selectedCase=suite.cases[0]?.id||null;moduleAccounts=loadModuleAccounts();collapsed=new Set();migrateModuleAccounts();
     const recoverable=[];
     for(const c of suite.cases){
       const draft=readDraft(id,c.id),saved=c.test_data||'';
@@ -106,15 +181,58 @@
     else note('已加载 '+suite.cases.length+' 条 · 保存在本机，修改后自动保存');
   }
   groups.onchange=()=>{if(groups.value)loadSuite(groups.value).catch(fail)};
+  let collapsed=new Set();
   function renderList(){
     list.replaceChildren();if(!suite)return;
-    const rows=suite.cases.filter(c=>c.title.toLowerCase().includes(filter.value.trim().toLowerCase()));
-    for(const c of rows){
-      const row=document.createElement('div');row.style.cssText='display:flex;align-items:center;gap:8px;padding:8px;border-bottom:1px solid var(--line)';
-      const check=document.createElement('input');check.type='checkbox';check.checked=chosen.has(c.id);check.style.width='auto';check.setAttribute('aria-label','选择用例 '+c.title);
-      check.onchange=()=>{if(check.checked)chosen.add(c.id);else chosen.delete(c.id);activate()};
-      const title=button(c.title,async()=>{try{await flush();selectedCase=c.id;renderEditor()}catch(e){fail(e)}});title.style.cssText='text-align:left;flex:1;white-space:normal;border:0;background:transparent;color:var(--ink);padding:4px';
-      const state=document.createElement('small');state.textContent=tag(c);row.append(check,title,state);list.append(row);
+    const kw=filter.value.trim().toLowerCase();
+    const rows=suite.cases.filter(c=>c.title.toLowerCase().includes(kw));
+    const buckets=new Map();
+    for(const c of rows){const m=moduleOf(c);if(!buckets.has(m))buckets.set(m,[]);buckets.get(m).push(c)}
+    const accounts=readAccounts();
+    for(const [m,items] of buckets){
+      const group=document.createElement('div');group.className='parsed-group';list.append(group);
+      const head=document.createElement('div');head.className='parsed-group-head';
+      const collapsedNow=collapsed.has(m)&&!kw;
+      const toggle=button('',()=>{if(collapsed.has(m))collapsed.delete(m);else collapsed.add(m);renderList()});
+      toggle.className='parsed-group-toggle';toggle.setAttribute('aria-label','展开或收起模块 '+m);
+      toggle.setAttribute('aria-expanded',String(!collapsedNow));toggle.title=collapsedNow?'展开模块':'收起模块';
+      const check=document.createElement('input');check.type='checkbox';check.style.width='auto';check.style.margin='0';
+      const moduleCases=suite.cases.filter(c=>moduleOf(c)===m);
+      const allChecked=moduleCases.every(c=>chosen.has(c.id)),someChecked=moduleCases.some(c=>chosen.has(c.id));
+      check.checked=allChecked;check.indeterminate=someChecked&&!allChecked;
+      check.setAttribute('aria-label','全选模块 '+m);
+      check.onchange=()=>{if(check.checked)for(const c of moduleCases)chosen.add(c.id);else for(const c of moduleCases)chosen.delete(c.id);activate();renderList()};
+      const leaf=m.includes('|')?m.slice(m.lastIndexOf('|')+1):m;
+      const label=button(leaf.trim()||m,()=>{if(collapsed.has(m))collapsed.delete(m);else collapsed.add(m);renderList()});
+      label.className='parsed-group-name';label.title=m;
+      const count=document.createElement('small');count.className='parsed-group-count';count.textContent=moduleCases.filter(c=>chosen.has(c.id)).length+'/'+moduleCases.length;
+      const sel=document.createElement('select');sel.className='parsed-group-account';sel.setAttribute('aria-label','模块 '+m+' 使用的测试账号');
+      const fallback=defaultAccount();
+      sel.append(new Option(fallback?'默认 · '+fallback:'默认账号',''));
+      for(const a of accounts)sel.append(new Option(a,a));
+      const assigned=moduleAccounts[m]||'';
+      if(assigned&&![...sel.options].some(o=>o.value===assigned)){sel.append(new Option(assigned+'（已删除）',assigned))}
+      if(m==='门店管理'&&storeAccountConflict()){
+        const conflict=new Option('请选择模块账号','__store_account_conflict__');
+        conflict.disabled=true;sel.append(conflict);sel.value=conflict.value;
+      }else sel.value=assigned;
+      sel.title=sel.options[sel.selectedIndex]?.text||'默认账号';
+      sel.onchange=()=>{if(m==='门店管理')for(const c of moduleCases)if(c.module!==m)delete moduleAccounts[c.module];if(sel.value)moduleAccounts[m]=sel.value;else delete moduleAccounts[m];persistModuleAccounts();activate();
+        sel.title=sel.options[sel.selectedIndex]?.text||'默认账号';
+        note(sel.value?'模块「'+m+'」将使用账号 '+sel.value+' 测试':'模块「'+m+'」恢复使用默认账号')};
+      const accountField=document.createElement('label');accountField.className='parsed-group-account-field';
+      const accountCaption=document.createElement('span');accountCaption.textContent='测试账号';
+      accountField.append(accountCaption,sel);
+      head.append(toggle,check,label,count,accountField);group.append(head);
+      if(collapsedNow)continue;
+      const body=document.createElement('div');body.className='parsed-group-body';group.append(body);
+      for(const c of items){
+        const row=document.createElement('div');row.className='parsed-case-row';
+        const check=document.createElement('input');check.type='checkbox';check.checked=chosen.has(c.id);check.style.width='auto';check.style.margin='0';check.setAttribute('aria-label','选择用例 '+c.title);
+        check.onchange=()=>{if(check.checked)chosen.add(c.id);else chosen.delete(c.id);renderList()};
+        const title=button(c.title,async()=>{try{await flush();selectedCase=c.id;renderEditor()}catch(e){fail(e)}});title.className='parsed-case-title';
+        const state=document.createElement('small');state.className='parsed-case-state';state.textContent=tag(c);row.append(check,title,state);body.append(row);
+      }
     }
     if(!rows.length){const p=document.createElement('p');p.textContent='没有匹配的用例';list.append(p)}
     run.textContent='测试所选用例（'+chosen.size+'）';activate();
@@ -215,7 +333,15 @@
   }
   const originalConfig=caseConfig;
   caseConfig=function(){
-    if(window.selectedParsedSuite)return {library_id:window.selectedParsedSuite.id,library_revision:window.selectedParsedSuite.revision,case_ids:window.selectedParsedSuite.case_ids,evidence_policy:'assertions'};
+    if(window.selectedParsedSuite){
+      if(storeAccountConflict()&&suite.cases.some(c=>chosen.has(c.id)&&moduleOf(c)==='门店管理')){
+        throw Error('原门店子模块使用不同账号，请为「门店管理」选择本次使用的账号');
+      }
+      const config={library_id:window.selectedParsedSuite.id,library_revision:window.selectedParsedSuite.revision,case_ids:window.selectedParsedSuite.case_ids,evidence_policy:'assertions'};
+      const mapping=window.selectedParsedSuite.module_accounts||{};
+      if(Object.keys(mapping).length)config.module_accounts=mapping;
+      return config;
+    }
     return originalConfig();
   };
   const originalRun=$('run').onclick;
@@ -233,5 +359,6 @@
     if(id&&rows.some(r=>r.id===id)){await loadSuite(id);chosen=new Set([...selected].filter(i=>suite.cases.some(c=>c.id===i)));renderList();}
     else {suite=null;window.selectedParsedSuite=null;controls.hidden=true;await loadList();}
   };
+  renderAccountList();
   loadList().catch(fail);
 })();

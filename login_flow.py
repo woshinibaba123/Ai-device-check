@@ -1,4 +1,4 @@
-"""Explicitly authorized Keenon onboarding; no coordinates or generic consent clicks."""
+"""Explicitly authorized Keenon onboarding and login controls."""
 import re
 import time
 
@@ -12,7 +12,14 @@ def is_login_page(nodes, package=''):
     labels={normalized(n.get('label','')) for n in scoped}
     editable=any(n.get('editable') for n in scoped)
     login_markers=PASSWORD|{'登录','登入','login','sign in','验证码登录','login by verify','密码登录'}
-    return editable and bool(labels & {normalized(label) for label in login_markers})
+    return merged_login_page(scoped) or editable and bool(labels & login_markers)
+
+
+def merged_login_page(nodes):
+    ids={n.get('id','').rsplit('/',1)[-1] for n in nodes}
+    return ('login-settings' in ids and 'login-account' in ids
+            and 'login-config-confirm' not in ids
+            and any(n['editable'] for n in nodes))
 
 
 def install_session_recovery(explorer, config, sleep, on_recovery=None):
@@ -73,7 +80,7 @@ def recover_saved_session(explorer, config, sleep):
 
 
 AGREE={'同意并继续','继续并同意','agree and continue','agree & continue'}
-PASSWORD={'账号密码登录','帐号密码登录','password login','log in with password','account password login','login by pwd'}
+PASSWORD={'账号密码登录','帐号密码登录','密码登录','password login','log in with password','account password login','login by pwd'}
 NEXT={'下一步','next'}
 CHINA={'中国','中国大陆','china','china mainland','mainland china','china (cn)','中国 (cn)'}
 
@@ -100,21 +107,26 @@ def matching(nodes, labels):
     return result
 
 
-def ui_confirmation(explorer,selector):
+def ui_confirmation(explorer,selector,nodes=None):
     """UI proof only; no source observer, screenshot or input-content export."""
     from automation import parse_ui
-    nodes=parse_ui(explorer.source())
-    if any(n['editable'] and n['secure'] for n in nodes):return None
+    if nodes is None:nodes=parse_ui(explorer.source())
+    if login_store_picker(nodes):return None
+    if password_field(nodes):return None
     if sum(n['editable'] for n in nodes)>=2 and (matching(nodes,PASSWORD) or matching(nodes,PASSWORD_MODE_SWITCH)):return None
     by=selector.get('by','accessibility id');value=selector.get('value','').strip()
     if by=='builtin_home':
-        if any(n['editable'] for n in nodes):return None
+        from automation import has_controls, startup_screen
         package=getattr(explorer,'app_package','')
         scoped=[n for n in nodes if not package or n.get('package')==package]
-        labels={normalized(n['label']) for n in scoped}
-        for group in ({'首页','门店','消息','我的'},{'home','stores','messages','my'}):
-            if group.issubset(labels):return ('builtin_home',tuple(sorted(group)))
-        return None
+        if is_login_page(scoped) or startup_screen(scoped):return None
+        if any(login_store_prompt(n) or n['id'].rsplit('/',1)[-1].startswith('login-') for n in scoped):return None
+        if matching(scoped,{'登录','登 录','登入','登錄','login','log in','sign in',
+                            '同意并登录','同意并登陆','agree and log in','agree and login','agree and sign in'}):
+            return None
+        controls=tuple((n['path'],n['kind'],n['id']) for n in scoped
+                       if not n['editable'] and has_controls([n]))
+        return ('builtin_home',controls) if controls else None
 
     if by in ('accessibility id','label'):found=matching(nodes,{normalized(value)})
     elif by=='id':found=[n for n in nodes if n['id']==value or value.startswith('flutter.') and n['id'].endswith('/'+value)]
@@ -135,8 +147,13 @@ def prepare(explorer):
     while time.monotonic()<deadline and taps<20:
         if explorer.stopped():raise LoginBlocked('登录前流程已停止。')
         nodes=parse_ui(explorer.wait_ui())
+        if close_release_notice(explorer,nodes):
+            taps+=1;time.sleep(.5);continue
         fields=[n for n in nodes if n['editable']]
-        if any(n['secure'] for n in fields):
+        if merged_login_page(nodes):
+            explorer.log('已进入合并登录页，使用页面当前的国家、地区和数据中心配置。')
+            return
+        if password_field(nodes):
             explorer.log('已进入账号密码登录页。')
             return
         if len(fields)>=2 and matching(nodes,PASSWORD):
@@ -246,14 +263,22 @@ PASSWORD_MODE_SWITCH={'验证码登录','验证码登陆','login by verify','ver
 ACCOUNT_ERRORS={'账号信息获取失败，请检查网络后重试','unable to check account. please retry'}
 
 def password_field(nodes):
-    secure=next((n for n in nodes if n['editable'] and n['secure']),None)
-    if secure:return secure
-    # Visible-password fields may not carry the platform secure flag. Require the
-    # password-mode switch AND an editable field whose OWN label IS the password
-    # label; free page text like "Forgot Password" must never count.
     fields=[n for n in nodes if n['editable']]
-    if len(fields)==2 and matching(nodes,PASSWORD_MODE_SWITCH) and any(re.fullmatch(r'(?:password|密码)',n['label'].strip(),re.I) for n in fields):
-        return fields[-1]
+    identified=identified_login_field(nodes,'login-password')
+    if identified:return identified
+    candidates=[n for n in fields if n['secure'] or any(
+        normalized(value) in {'密码','请输入密码','password','enter password','enter your password'}
+        for value in (n['label'],n.get('hint','')))]
+    if candidates:return candidates[0] if len(candidates)==1 else None
+    # A filled Flutter field may expose its current value instead of its hint.
+    # The switch to verification-code login confirms the current password mode.
+    if len(fields)==2 and matching(nodes,PASSWORD_MODE_SWITCH) and not matching(nodes,PASSWORD):
+        account=identified_login_field(nodes,'login-account',False)
+        field=fields[0] if account is fields[1] else fields[1]
+        if not any(normalized(value) in {
+            '验证码','请输入验证码','verification code','enter verification code','otp'
+        } for value in (field['label'],field.get('hint',''))):
+            return field
     return None
 
 def dismiss_keyboard(explorer):
@@ -263,6 +288,39 @@ def dismiss_keyboard(explorer):
             if explorer.stopped():
                 from automation import LoginBlocked
                 raise LoginBlocked('登录已停止。')
+
+
+def open_login_settings(explorer):
+    """Open the settings sheet from the unified login page."""
+    from automation import LoginBlocked, parse_ui
+    dismiss_keyboard(explorer)
+    nodes=parse_ui(explorer.wait_ui())
+    controls=[n for n in nodes if n['id']=='login-settings']
+    if len(controls)!=1:
+        raise LoginBlocked('登录页左上角的国家或地区入口未唯一匹配。')
+    control=controls[0]
+    if explorer.platform=='Android':
+        bounds=re.fullmatch(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]',control['bounds'])
+        if bounds:
+            left,top,right,bottom=map(int,bounds.groups())
+            # Flutter reports the toolbar slot, but only its left-hand label opens the sheet.
+            label_right=min(right,left+bottom-top)
+            control={**control,'bounds':f'[{left},{top}][{label_right},{bottom}]'}
+    explorer.tap(control)
+
+
+def wait_login_settings(explorer, sleep):
+    from automation import LoginBlocked, parse_ui
+    deadline=time.monotonic()+8
+    while not explorer.stopped():
+        source=explorer.source()
+        if any(n['id']=='login-config-country' for n in parse_ui(source)):
+            explorer.log('已打开登录页底部的国家、地区和数据中心设置。')
+            return source
+        if time.monotonic()>=deadline:
+            raise LoginBlocked('点击登录页左上角的国家或地区入口后，未看到设置面板。')
+        sleep(.4)
+    raise LoginBlocked('已停止等待登录设置面板。')
 
 def wait_login_snapshot(explorer, timeout=12):
     """An empty Flutter semantics frame is not evidence of a mode change."""
@@ -280,6 +338,7 @@ def wait_login_snapshot(explorer, timeout=12):
 def ensure_password(explorer):
     from automation import parse_ui, LoginBlocked
     nodes=parse_ui(explorer.source())
+    if field:=password_field(nodes):return field
     # Hiding the keyboard alone leaves Flutter's account Focus active. Move focus
     # to the empty second field before switching modes so its blur callback and
     # account lookup cannot reset a password mode selected moments earlier.
@@ -291,7 +350,7 @@ def ensure_password(explorer):
             explorer.log('先让账号框失焦，等待账号判断，再切换密码模式。')
             time.sleep(1.3)
             nodes=parse_ui(explorer.source())
-    if password_field(nodes):return
+    if field:=password_field(nodes):return field
     dismiss_keyboard(explorer)
     explorer.log('收起键盘，等待账号输入及账号类型判断完成。')
     deadline=time.monotonic()+45
@@ -300,11 +359,9 @@ def ensure_password(explorer):
     while time.monotonic()<deadline:
         if explorer.stopped():raise LoginBlocked('登录已停止。')
         nodes=parse_ui(explorer.source())
-        if password_field(nodes):
-            pf=password_field(nodes)
-            labels='; '.join((n['label'] or n['kind'])+'@'+n['bounds'] for n in nodes if n['editable'])
-            explorer.log('已识别密码输入框：'+(pf['label'] or pf['kind'])+' bounds='+pf['bounds']+'；页面输入框：'+labels)
-            return
+        if field:=password_field(nodes):
+            explorer.log('已识别密码输入框。')
+            return field
         buttons=matching(nodes,PASSWORD)
         explorer.login_diagnostics={'phase':'password_mode','editable_fields':sum(n['editable'] for n in nodes),
             'secure_fields':sum(n['editable'] and n['secure'] for n in nodes),
@@ -322,7 +379,7 @@ def ensure_password(explorer):
             # Keyboard dismissal can rebuild Flutter semantics and move bounds.
             # Resolve again and invoke the actionable element, not old coordinates.
             fresh=parse_ui(explorer.source())
-            if password_field(fresh):return
+            if field:=password_field(fresh):return field
             current=matching(fresh,PASSWORD)
             if len(current)!=1:
                 time.sleep(.5);continue
@@ -345,6 +402,25 @@ def ensure_password(explorer):
     raise LoginBlocked('45 秒内仍未识别密码输入框；模式切换控件 '+str(detail.get('unique_switch_controls',0))+' 个，实际切换 '+str(clicks)+' 次；未填密码、未发送验证码或登录请求。')
 
 
+def identified_login_field(nodes, identifier, secure=None):
+    fields=[n for n in nodes if n['editable'] and (secure is None or n['secure']==secure)]
+    anchors=[n for n in nodes if n['id'].rsplit('/',1)[-1]==identifier]
+    matches=[n for n in fields if any(n['path']==a['path'] or n['path'].startswith(a['path']+'/') for a in anchors)]
+    return matches[0] if len(matches)==1 else None
+
+
+def account_field(nodes, account):
+    fields=[n for n in nodes if n['editable'] and not n['secure']]
+    anchors=[n for n in nodes if n['id'].rsplit('/',1)[-1]=='login-account']
+    if anchors:
+        field=identified_login_field(nodes,'login-account',False)
+        return dict(field,login_field_id='login-account') if field else None
+    labels={'账号','account','请输入账号','enter account','邮箱','email','手机号','phone number'}
+    named=[n for n in fields if any(normalized(v) in labels for v in (n['label'],n.get('hint','')))
+           or n['label'].strip()==account.strip()]
+    return named[0] if len(named)==1 else fields[0] if len(fields)==1 else None
+
+
 def fill_account(explorer, account, selector=None):
     """Do not switch login mode until the account field reports the actual value."""
     from automation import parse_ui, LoginBlocked
@@ -362,10 +438,10 @@ def fill_account(explorer, account, selector=None):
                 candidates=[n for n in fields if n.get('path')==value] if by=='xpath' else [n for n in fields if n.get('id')==value] if by=='id' else [n for n in fields if n.get('label')==value]
                 if len(candidates)==1:node=candidates[0]
             return explorer.find(selector), node
-        fields=[n for n in parse_ui(explorer.source()) if n['editable'] and not n['secure']]
-        if not fields:return None,None
-        return explorer.find({'by':'xpath','value':fields[0]['path']}), fields[0]
-    expected=account.strip();writes=0;stable=0
+        node=account_field(parse_ui(explorer.source()),account)
+        if node is None:return None,None
+        return explorer.find({'by':'xpath','value':node['path']}), node
+    expected=account.strip();writes=0;stable=0;located=False
     # Native typing and a Flutter semantics refresh can each take several
     # seconds on a cold emulator. Allow two confirmed reads after that work.
     deadline=time.monotonic()+60;next_write=0
@@ -374,6 +450,7 @@ def fill_account(explorer, account, selector=None):
         eid,node=locate()
         if eid is None:
             stable=0;time.sleep(.5);continue
+        located=True
         now=time.monotonic()
         if writes<2 and stable==0 and now>=next_write:
             explorer._account_focus_settled=False
@@ -396,14 +473,59 @@ def fill_account(explorer, account, selector=None):
                 if explorer.stopped():raise LoginBlocked('登录已停止。')
         if not matches and node is not None:
             # Flutter can replace the element reference after typing. Verify fresh UI data in memory.
-            fresh=[n for n in parse_ui(explorer.source()) if n['editable'] and not n['secure']]
-            if fresh:matches=any(isinstance(value,str) and value.strip()==expected for value in (fresh[0]['label'],fresh[0]['value']))
+            fresh=account_field(parse_ui(explorer.source()),account)
+            if fresh:matches=any(isinstance(value,str) and value.strip()==expected for value in (fresh['label'],fresh['value']))
         stable=stable+1 if matches else 0
         if stable>=2:
             explorer.log('已确认测试账号填入输入框，接下来判断账号类型并切换密码登录。')
             return
         time.sleep(.3)
+    if not located:raise LoginBlocked('登录页未找到唯一的账号输入框，未填写账号或密码。')
     raise LoginBlocked('账号输入内容未能确认，未点击账号密码登录；请检查账号输入框定位。')
+
+
+def login_store_prompt(node):
+    return any(prompt in normalized(node['label']) for prompt in (
+        '请选择您要登录的门店','請選擇您要登入的門店','select the store you want to log in'))
+
+
+def login_store_picker(nodes):
+    return (any(normalized(line) in {'切换门店','切換門店','switch store'}
+                for n in nodes for line in n['label'].splitlines())
+            and any(login_store_prompt(n) for n in nodes))
+
+
+def close_release_notice(explorer,nodes):
+    from popup_handler import release_notice_close
+    target=release_notice_close(nodes)
+    if target is None:return False
+    explorer.log('关闭顶部发版公告。')
+    explorer.tap(target)
+    return True
+
+
+def enter_login_store(explorer,nodes,options=()):
+    """Choose a visible store on the dedicated login picker."""
+    package=getattr(explorer,'app_package','')
+    start=next((i for i,n in enumerate(nodes) if login_store_prompt(n)),len(nodes))
+    rows=[n for n in nodes[start+1:] if not n['editable'] and not n['scrollable']
+                and n['label'].strip() and (not package or n['package']==package)
+                and normalized(n['label']) not in {
+                    '切换门店','切換門店','switch store','取消','返回','关闭','關閉','cancel','back','close'}
+                and not login_store_prompt(n)]
+    candidates=[n for n in rows if n['clickable']]
+    if getattr(explorer,'platform',None)=='Android':
+        # Some Flutter store rows expose only a bounded text node.
+        candidates.extend(n for n in rows if not n['clickable'] and n['bounds']
+                          and not any(n['path'].startswith(parent['path']+'/') for parent in candidates))
+    preferred,bare=options or ('','')
+    if preferred or bare:
+        matches=[n for n in candidates if n['label'].strip()==(preferred or bare)]
+        if preferred or matches:candidates=matches if len(matches)==1 else []
+    if not candidates:return False
+    explorer.log('登录门店选择页：进入'+('用例指定门店。' if preferred else '页面可用门店。'))
+    explorer.tap(candidates[0])
+    return True
 
 
 def wait_post_login(explorer, sleep, timeout=90):
@@ -411,13 +533,24 @@ def wait_post_login(explorer, sleep, timeout=90):
     from automation import parse_ui, has_controls, LoginBlocked
     deadline=time.monotonic()+timeout
     markers=('password','login by verify','other login methods','already read and agree')
+    picker_seen=False;store_selected=False
     while time.monotonic()<deadline:
         if explorer.stopped():raise LoginBlocked('登录等待已停止。')
         nodes=parse_ui(explorer.source())
+        if close_release_notice(explorer,nodes):
+            sleep(.7)
+            continue
+        if login_store_picker(nodes):
+            picker_seen=True
+            if not store_selected:
+                store_selected=enter_login_store(explorer,nodes,getattr(explorer,'login_store_options',()))
+            sleep(.7)
+            continue
         labels=' '.join(n['label'].casefold() for n in nodes)
         reader=getattr(explorer,'route_reader',None)
         route=reader.read() if reader else ''
         if has_controls(nodes) and not any(n['editable'] for n in nodes) and not any(m in labels for m in markers) and not route.startswith('/login'):
             return
         sleep(.7)
+    if picker_seen:raise LoginBlocked('登录后停在门店选择页，未能进入门店。')
     raise LoginBlocked('登录接口已确认成功，但登录后的页面持续加载，90 秒内未就绪。')

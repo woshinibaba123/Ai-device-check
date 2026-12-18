@@ -47,6 +47,24 @@ class StoreTests(unittest.TestCase):
         self.assertNotIn('PRIVATE_INPUT_VALUE',json.dumps(logs))
         self.assertEqual(logs[-1]['excel_name'],'cases.xlsx')
 
+    def test_module_field_is_saved_and_grouped(self):
+        source={'path':'/deleted/other.xlsx','cases':[
+            {'id':'Sheet:2','title':'打开设置','steps':'点击我的','expected':'设置入口存在','priority':'P1','precondition':'','test_data':'','module':'登录'},
+            {'id':'Sheet:3','title':'门店列表','steps':'打开门店','expected':'列表可见','priority':'P1','precondition':'','test_data':'','module':'门店信息管理'}]}
+        result={'excel_plan_id':'d'*32,'binding_schema':excel_plan_cache.VERSION,'cases':[
+            {'id':'Sheet:2','sheet':'Sheet','row':2,'title':'打开设置','plan':self.plan,'business_steps':[]},
+            {'id':'Sheet:3','sheet':'Sheet','row':3,'title':'门店列表','plan':self.plan,'business_steps':[]}]}
+        suite=self.store.save_generation(result,source,{})
+        book=self.store.book(suite['id'],suite['revision'])
+        self.assertEqual([c['module'] for c in book['cases']],['登录','门店管理'])
+
+    def test_legacy_cases_without_module_fall_back_to_default_group(self):
+        suite=self.store.get(self.suite['id'])
+        for row in suite['cases']:row.pop('module',None)
+        self.store.commit(suite)
+        book=self.store.book(suite['id'],suite['revision'])
+        self.assertEqual(book['cases'][0]['module'],'未分类')
+
     def test_data_and_number_only_precondition_edits_preserve_plan_and_bind_input(self):
         target={'by':'id','value':'staff-login-robot-number'}
         plan={'requires':[],'steps':[{'action':'input',**target,'text':'TEST-OLD'},

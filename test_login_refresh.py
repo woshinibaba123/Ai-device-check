@@ -92,16 +92,27 @@ class SavedSessionRecoveryTests(unittest.TestCase):
   with patch('login_flow.wait_post_login'):
    login_flow.recover_saved_session(e,cfg,Mock())
   self.assertEqual(e.login.call_args.args[0]['success'],cfg['success'])
- def test_builtin_home_requires_complete_navigation_without_input(self):
-  from automation import parse_ui
-  e=Mock();e.app_package='';selector={'by':'builtin_home','value':'keenon_root_navigation'}
-  home='<hierarchy>'+''.join('<node text="'+t+'"/>' for t in ('首页','门店','消息','我的'))+'</hierarchy>'
-  e.source.return_value=home
-  self.assertIsNotNone(login_flow.ui_confirmation(e,selector))
-  e.source.return_value=home.replace('<node text="我的"/>','')
-  self.assertIsNone(login_flow.ui_confirmation(e,selector))
-  e.source.return_value=home.replace('</hierarchy>','<node class="android.widget.EditText"/></hierarchy>')
-  self.assertIsNone(login_flow.ui_confirmation(e,selector))
+ def test_builtin_confirmation_accepts_business_controls_without_fixed_navigation(self):
+  e=Mock();e.app_package='com.example';selector={'by':'builtin_home','value':'keenon_root_navigation'}
+  def screen(*controls):
+   return '<hierarchy>'+''.join('<node package="com.example" '+c+'/>' for c in controls)+'</hierarchy>'
+  entry='text="门店信息管理" clickable="true"'
+  field='class="android.widget.EditText"'
+  e.source.return_value=screen(entry,field)
+  confirmed=login_flow.ui_confirmation(e,selector)
+  self.assertIsNotNone(confirmed)
+  e.source.return_value=screen('text="Store settings" clickable="true"',field)
+  self.assertEqual(login_flow.ui_confirmation(e,selector),confirmed)
+  for pending in (
+   screen('clickable="true"'),
+   screen('text="KEENON" clickable="true"'),
+   screen(field,'text="登录" clickable="true"'),
+   screen('text="请选择您要登录的门店"',entry),
+   '<hierarchy><node package="com.android.launcher" text="Apps" clickable="true"/></hierarchy>',
+  ):
+   with self.subTest(pending=pending):
+    e.source.return_value=pending
+    self.assertIsNone(login_flow.ui_confirmation(e,selector))
 
  def test_reuses_config_and_preserves_verification(self):
   e=Mock();e.secrets=[];e.login.return_value={'status':'confirmed','confirmation':'existing_session_ui'}

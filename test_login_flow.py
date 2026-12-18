@@ -67,6 +67,32 @@ class LoginFlowTests(unittest.TestCase):
         self.assertEqual(d.clicked.count(''),1)
     def test_existing_password_screen_does_not_repeat_steps(self):
         d=Driver();d.state='password';login_flow.prepare(d);self.assertFalse(d.clicked)
+
+    def test_merged_login_page_with_password_switch_below_keyboard(self):
+        d=Driver()
+        d.source=lambda: ('<hierarchy><node resource-id="login-settings" text="中国"/>'
+                          '<node resource-id="login-account" class="android.widget.EditText"/>'
+                          '<node resource-id="login-verification-code" class="android.widget.EditText"/>'
+                          '</hierarchy>')
+        self.assertTrue(login_flow.is_login_page(parse_ui(d.source())))
+        login_flow.prepare(d)
+        self.assertEqual(d.clicked,[])
+
+    def test_login_settings_waits_for_bottom_sheet_before_returning_source(self):
+        from unittest.mock import Mock
+        opened='<hierarchy><node resource-id="login-config-country" text="中国"/></hierarchy>'
+        login=('<hierarchy><node resource-id="login-settings" text="中国" '
+               'clickable="true" bounds="[58,125][913,173]"/></hierarchy>')
+        e=Mock()
+        e.platform='Android';e.base='/session/test';e.stopped.return_value=False
+        e.wait_ui.return_value=login
+        e.source.side_effect=[login,opened]
+        sleep=Mock()
+        login_flow.open_login_settings(e)
+        self.assertEqual(login_flow.wait_login_settings(e,sleep),opened)
+        self.assertEqual([call[0] for call in e.method_calls[:3]],['call','wait_ui','tap'])
+        self.assertEqual(e.tap.call_args.args[0]['bounds'],'[58,125][106,173]')
+        sleep.assert_called_once()
     def test_unknown_screen_stops(self):
         d=Driver();d.state='done'
         with self.assertRaises(LoginBlocked):login_flow.prepare(d)
@@ -135,6 +161,22 @@ class LoginFlowTests(unittest.TestCase):
         d=Driver();d.state='verify'
         self.assertIsNone(login_flow.password_field(parse_ui(d.source())))
 
+    def test_visible_password_is_detected_before_any_mode_switch(self):
+        d=Driver();d.state='password';d.platform='Android'
+        account='<node class="android.widget.EditText" resource-id="login-account"/>'
+        edit='<node class="android.widget.EditText" bounds="[10,10][100,60]" text="fixture-value"'
+        for controls in (
+            '<node resource-id="login-password">'+edit+'/></node>',
+            edit+' hint="请输入密码"/>',
+            edit+'/><node class="android.widget.Button" text="验证码登录"/>',
+        ):
+            with self.subTest(controls=controls):
+                d.source=lambda:'<hierarchy>'+account+controls+'</hierarchy>'
+                field=login_flow.ensure_password(d)
+                self.assertEqual(field['label'],'fixture-value')
+                self.assertFalse(field['secure'])
+                self.assertEqual(d.clicked,[])
+
     def test_account_value_is_confirmed_before_continuing(self):
         from unittest.mock import Mock
         exp=Mock();exp.base='/session/s';exp.stopped.return_value=False
@@ -159,6 +201,26 @@ class LoginFlowTests(unittest.TestCase):
         self.assertLessEqual(exp.type.call_count,2)
 
 class FreshAccountReadTests(unittest.TestCase):
+    def test_focus_rebuild_uses_current_account_xpath(self):
+        from unittest.mock import Mock
+        from automation import ELEMENT
+        driver=Mock(return_value={ELEMENT:'fresh'})
+        explorer=Explorer(driver,'s','Android',lambda _:None,lambda *args:None)
+        explorer.wait_ui=Mock(return_value=(
+            '<hierarchy><node/><node resource-id="login-account">'
+            '<node class="android.widget.EditText"/></node></hierarchy>'))
+        node={'path':'/hierarchy[1]/node[1]','bounds':'[0,0][100,100]',
+              'id':'login-account'}
+        with patch('automation.time.sleep'):
+            explorer.type('stale','test-value',node)
+        driver.assert_any_call('POST','/session/s/element',{
+            'using':'xpath','value':'/hierarchy[1]/node[2]/node[1]'})
+
+    def test_prefilled_other_account_resolves_by_flutter_id_before_text_guessing(self):
+        xml='<hierarchy><node resource-id="login-account"><node class="android.widget.EditText" text="previous@example.test"/></node><node class="android.widget.EditText" hint="账号"/></hierarchy>'
+        chosen=login_flow.account_field(parse_ui(xml),'current@example.test')
+        self.assertEqual(chosen['path'],'/hierarchy[1]/node[1]/node[1]')
+
     def test_slow_native_typing_still_allows_two_confirmed_reads(self):
         from unittest.mock import Mock,patch
         import login_flow
@@ -181,6 +243,56 @@ class FreshAccountReadTests(unittest.TestCase):
         self.assertNotIn('test-account',str(exp.log.call_args_list))
 
 class PostLoginReadinessTests(unittest.TestCase):
+    def test_ui_login_enters_store_before_confirming_home(self):
+        from test_automation import FakeDriver
+        for preferred,selected in (('', '第一门店'),('第二门店','第二门店')):
+            with self.subTest(preferred=preferred):
+                d=FakeDriver(login=True)
+                source=d.source
+                notice=('<node content-desc="发版公告&#10;通知" clickable="true">'
+                        '<node class="android.widget.Button" content-desc="Close" clickable="true"/></node>')
+                picker=('<hierarchy><node text="切换门店"/>'
+                        '<node text="请选择您要登录的门店:"/>'
+                        '<node text="取消" clickable="true"/>'
+                        '<node text="第一门店" bounds="[25,300][500,389]"/>'
+                        '<node text="第二门店" bounds="[25,389][500,477]"/></hierarchy>')
+                d.source=lambda:picker if d.state=='picker' else (
+                    picker.replace('<hierarchy>','<hierarchy>'+notice) if d.state=='notice' else source())
+                exp=Explorer(d,'s','Android',lambda *a:None,lambda *a:None)
+                exp.login_store_options=(preferred,'')
+
+                def tap(node):
+                    label=node['label']
+                    d.clicked.append(label)
+                    if label=='登录':d.state='notice'
+                    elif label=='Close':d.state='picker'
+                    elif label==selected:d.state='A'
+
+                exp.tap=tap
+                with patch('automation.time.sleep'),patch('login_flow.prepare'),patch(
+                        'login_flow.fill_account'),patch('login_flow.dismiss_keyboard'):
+                    result=exp.login({'enabled':True,'flow':'keenon_china','account':'test',
+                                      'password':'secret','verification':'ui',
+                                      'success':{'by':'label','value':'首页'}})
+                self.assertEqual(result['status'],'confirmed')
+                self.assertEqual(d.clicked.count(selected),1)
+                self.assertNotIn('取消',d.clicked)
+                self.assertLess(d.clicked.index('Close'),d.clicked.index(selected))
+
+    def test_post_login_waits_for_store_picker_to_close(self):
+        from unittest.mock import Mock
+        picker=('<hierarchy><node text="切换门店"/><node text="请选择您要登录的门店"/>'
+                '<node text="测试门店" clickable="true"/></hierarchy>')
+        exp=Mock()
+        exp.stopped.return_value=False
+        exp.app_package=''
+        exp.login_store_options=()
+        exp.route_reader=None
+        exp.source.side_effect=[picker,picker,'<hierarchy><node text="首页" clickable="true"/></hierarchy>']
+        login_flow.wait_post_login(exp,Mock())
+        exp.tap.assert_called_once()
+        self.assertEqual(exp.tap.call_args.args[0]['label'],'测试门店')
+
     def test_clickable_loading_surface_is_not_ready(self):
         from unittest.mock import Mock
         import login_flow

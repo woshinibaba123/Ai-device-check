@@ -11,7 +11,15 @@ from pathlib import Path
 
 LOCK=threading.RLock()
 SETTINGS=('source','h5_source','execution_mode','adapter_id','entrypoint','model','region','target_language','call_acceptance','excel_observation_mode')
-FIELDS=('title','priority','precondition','steps','expected','test_data')
+FIELDS=('title','priority','precondition','steps','expected','test_data','module')
+DEFAULT_MODULE='未分类'
+def module_group(module):
+    leaf=(module or '').rsplit('|',1)[-1].strip()
+    if leaf.startswith(('门店管理','门店地址管理','门店信息管理','门头照')):
+        return '门店管理'
+    return module or DEFAULT_MODULE
+
+
 ROBOT_NUMBER_LINE=re.compile(
     r'^[ \t]*(?:【\d+】[ \t]*)?(?:机器人(?:生产)?编号|机器人机编|机编)[ \t]*[：:=][ \t]*'
     r'([A-Za-z0-9][A-Za-z0-9_-]{3,63})(?=\s|[（(，,。；;]|$).*$',re.M)
@@ -221,8 +229,32 @@ class Store:
                 self.commit(suite);self.record(suite,'source_recovered','已通过 Excel 文件指纹恢复来源名称')
                 recovered.append(suite['id'])
         return recovered
+    def ensure_modules(self,identifier):
+        """Backfill module labels for suites parsed before modules were stored.
+
+        Runs at most once per suite: only when cases lack module and the original
+        workbook is still present with an unchanged fingerprint."""
+        with LOCK:
+            suite=self.get(identifier)
+            cases=suite.get('cases',[])
+            if not cases or all(c.get('module') for c in cases):return suite
+            source=suite.get('source_path','')
+            path=Path(source).expanduser() if source else None
+            if path is None or not path.is_file() or path.suffix.lower()!='.xlsx':return suite
+            if suite.get('source_fingerprint') and hashlib.sha256(path.read_bytes()).hexdigest()!=suite['source_fingerprint']:return suite
+            import case_workbook
+            try:book=case_workbook.read(str(path))
+            except (OSError,ValueError):return suite
+            modules={case['id']:case.get('module','') for case in book['cases']}
+            changed=False
+            for case in cases:
+                module=modules.get(case['id'],'')
+                if module and case.get('module')!=module:
+                    case['module']=module;changed=True
+            if changed:self.commit(suite)
+            return suite
     def book(self,identifier,revision=None,case_ids=None):
-        suite=self.get(identifier)
+        suite=self.ensure_modules(identifier)
         if revision is not None:self.check(suite,revision)
         if case_ids is not None and (not isinstance(case_ids,list) or not case_ids or set(case_ids)-{c['id'] for c in suite['cases']}):raise ValueError('请选择库中存在的用例')
         import cloud_library
@@ -234,7 +266,7 @@ class Store:
             plan=row.get('plan') if not row.get('needs_reanalysis') and not missing_binding else None
             if plan and any(s['action']=='input' and s.get('value') in ROBOT_NUMBER_INPUTS for s in plan['steps']):
                 plan=bind_robot_test_data(plan,row)
-            cases.append({**{k:row.get(k,'') for k in FIELDS},'id':row['id'],'sheet':'已解析用例','row':n,'module':'已解析用例',
+            cases.append({**{k:row.get(k,'') for k in FIELDS},'id':row['id'],'sheet':'已解析用例','row':n,'module':module_group(row.get('module')),
                 'group':'手机 App','mobile':True,'scope_reason':'从已解析用例库加载','plan_text':json.dumps(plan,ensure_ascii=False) if plan else '',
                 'ai_pending':'' if plan else missing_binding or row.get('partial_reason') or '需要重新 AI 分析或绑定运行步骤',
                 'ai_incomplete':row.get('partial_reason','') if plan else '',

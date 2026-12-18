@@ -1,6 +1,7 @@
 import host_runtime
 """Scoped WebView operations through the app's Appium session."""
 import re
+import random
 import time
 import os
 import shutil
@@ -21,7 +22,7 @@ class H5BackUnavailable(RuntimeError):
 class WebViewContextTimeout(RuntimeError):
     """Appium may still be processing the switch after the client timed out."""
 
-WEB_ACTIONS={'web_tap','web_assert','web_input','web_assert_input','web_back','web_save','web_observe','web_drag','web_address_confirm'}
+WEB_ACTIONS={'web_tap','web_assert','web_input','web_assert_input','web_back','web_save','web_observe','web_drag','web_address_confirm','web_select_storefront_store'}
 
 
 def driver_path(root,device=None):
@@ -244,20 +245,34 @@ const form=editor?.querySelector('.lp-address-form-panel');
 const buttons=editor?[...editor.querySelectorAll('.lp-toolbar > button:first-child')].filter(
   e=>visible(e)&&!e.disabled&&e.getAttribute('aria-disabled')!=='true'): [];
 const search=[...document.querySelectorAll('input[type=search]')].filter(e=>visible(e)&&!e.disabled&&!e.readOnly);
+const previewOpen=[...document.querySelectorAll('.van-image-preview')].some(visible);
+const previewClose=[...document.querySelectorAll('.van-image-preview .van-image-preview__close-icon')]
+  .filter(e=>visible(e)&&(!activeDialog||activeDialog.contains(e)||e.closest('.van-image-preview')===activeDialog)
+    &&e.getAttribute('aria-disabled')!=='true');
 return {route, stage:editor?(form&&visible(form)?'form':editor.className):'',
         back:buttons.length===1?buttons[0]:null, dialog:activeDialog?text(activeDialog):'',
+        previewClose:previewClose.length===1?previewClose[0]:null,
         editorBackStaysInWebView:window.history.length>1,
-        ready:search.length===1, keyword:search.length===1?search[0].value:null};
+        ready:!previewOpen&&search.length===1, keyword:search.length===1?search[0].value:null};
 """
         previous=None
         actions=0
         cleared_search=False
+        closed_preview=False
         for _ in range(10):
             if stopped():return False
             state=self.js(state_script,read_only=True)
             route=state.get('route')
             dialog=state.get('dialog')
             if route=='#/storeAddressManage':
+                close=state.get('previewClose') or {}
+                eid=close.get(automation.ELEMENT) or close.get('ELEMENT')
+                if eid:
+                    if not closed_preview:
+                        self.e.call('POST',self.e.base+'/element/'+eid+'/click',{})
+                        closed_preview=True
+                    sleep(.3)
+                    continue
                 if state.get('ready') and not dialog:
                     if not state.get('keyword'):return True
                     if not cleared_search:
@@ -340,6 +355,30 @@ return {viewport_width:innerWidth,viewport_height:innerHeight,title:clean(docume
     def perform(self,step,*,allow_storefront_picker=False):
         self.collect_diagnostics()
         action=step['action']
+        if action=='web_select_storefront_store':
+            deadline=time.monotonic()+15
+            while not self.e.stopped() and time.monotonic()<deadline:
+                selection=self.js(DOM_TARGETS+"""
+if(location.hash.split('?')[0]!=='#/storeAddressManage'||activeDialog)return {ready:false};
+const candidates=[...document.querySelectorAll('article[data-store-id]')].filter(visible).flatMap(row=>{
+  const empty=row.querySelector('[data-testid="store-address-no-storefront-photo"]');
+  const button=row.querySelector('button[data-testid="store-address-change-storefront-photo"]');
+  const name=row.querySelector('[data-testid="store-address-store-name"],.store-address-page__store-name');
+  const store=name?.textContent.trim();
+  if(!row.dataset.storeId||!store||store===arguments[0]||!empty||!visible(empty)||
+     !button||button.disabled||!visible(button))return [];
+  return [{store_id:row.dataset.storeId,store}];
+});
+return {ready:true,candidates};""",[step.get('text','')],read_only=True)
+                candidates=selection.get('candidates')
+                if candidates:
+                    return {'action':action,**random.choice(candidates)}
+                if selection['ready']:
+                    self.perform({'action':'web_scroll'})
+                time.sleep(.5)
+            from case_runner import CaseBlocked
+            if self.e.stopped():raise CaseBlocked('用户停止')
+            raise CaseBlocked('未找到可上传门头照的候选门店')
         if action=='web_observe':
             if step.get('address_test_ids'):
                 from address_selectors import for_device

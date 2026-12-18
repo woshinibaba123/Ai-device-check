@@ -33,7 +33,19 @@ def modal_present(nodes):
     return debug_panel_open(nodes) or privacy_update_target(nodes) is not None or any('dialog' in n['kind'].lower() or 'alert' in n['kind'].lower() or n['id'].endswith('/alertTitle') for n in nodes)
 
 
+def release_notice_close(nodes):
+    notices=[n['path']+'/' for n in nodes if n.get('path') and
+             n['label'].splitlines() and n['label'].splitlines()[0].strip() in {'发版公告','發版公告'}]
+    matches=[n for n in nodes if n['clickable'] and not n['editable'] and
+             (n['label'].strip().casefold() in {'close','关闭','關閉','×','✕'} or
+              n['id'].rsplit('/',1)[-1].casefold() in CLOSE_IDS) and
+             any(n['path'].startswith(path) for path in notices)]
+    return matches[0] if len(matches)==1 else None
+
+
 def close_target(nodes):
+    notice=release_notice_close(nodes)
+    if notice:return notice,'关闭发版公告'
     if debug_panel_open(nodes):
         hide=next((n for n in nodes if n['clickable'] and n['label'].strip().casefold()=='hide'),None)
         return hide,'关闭 H5 调试面板，避免读取日志或存储数据'

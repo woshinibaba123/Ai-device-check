@@ -189,6 +189,18 @@ class AuthCasesTests(unittest.TestCase):
         explorer.tap.assert_not_called()
         explorer.call.assert_not_called()
 
+    def test_installed_login_setup_backs_out_of_known_auth_subpage(self):
+        explorer=SimpleNamespace(app_package='com.example',stopped=lambda:False,
+                                 tap=Mock(),back=Mock(),call=Mock())
+        explorer.settled_source=Mock(side_effect=[
+            '<hierarchy><node package="com.example" resource-id="staff-login-next"/></hierarchy>',
+            '<hierarchy><node package="com.example" class="android.widget.EditText" resource-id="login-account"/>'
+            '<node package="com.example" resource-id="login-switch-mode"/></hierarchy>',
+        ])
+        auth_case_setup.open_login_by_logout(explorer,lambda _:None)
+        explorer.back.assert_called_once()
+        explorer.call.assert_not_called()
+
 class RuntimeFieldTests(unittest.TestCase):
     def test_ambiguous_fields_are_blocked_and_password_role_requires_secure(self):
         import automation

@@ -314,6 +314,13 @@ class Explorer:
             # adb input text through an IME and can hang on Android 16.
             self.tap(node)
             time.sleep(.5)
+            login_field_id=node.get('login_field_id') or node.get('id')
+            if login_field_id in ('login-account','login-password'):
+                nodes=parse_ui(self.wait_ui())
+                current=login_flow.password_field(nodes) if login_field_id=='login-password' else (
+                    login_flow.identified_login_field(nodes,login_field_id,secure=False))
+                if current is None:raise LoginBlocked('聚焦后未找到唯一的登录输入框，未继续填写。')
+                node=current
             fresh=self.find({'by':'xpath','value':node['path']})
             sent=self.call('POST',self.base+'/execute/sync',{'script':'mobile: replaceElementValue','args':[{'elementId':fresh,'text':text}]})
             if sent is False:raise LoginBlocked('原生输入服务未接受文本，未继续提交。')
@@ -377,9 +384,9 @@ class Explorer:
         if use_probe and probe is None:raise LoginBlocked('所选接口登录验证需要源码测试构建观察器')
         if not use_probe and not success:raise LoginBlocked('旧包页面登录验证需要登录后唯一标识')
         ui_previous=None;ui_stable=0
-        def ui_ready():
+        def ui_ready(nodes=None):
             nonlocal ui_previous,ui_stable
-            observed=login_flow.ui_confirmation(self,config.get('success',{}))
+            observed=login_flow.ui_confirmation(self,config.get('success',{}),nodes)
             ui_stable=ui_stable+1 if observed and observed==ui_previous else 1 if observed else 0
             ui_previous=observed
             return ui_stable>=2
@@ -405,15 +412,8 @@ class Explorer:
             if not fallback:raise LoginBlocked('未识别到'+{'account_selector':'账号输入框','password_selector':'密码输入框','submit_selector':'登录按钮'}[key]+'；请先配置进入登录页的操作，或展开高级登录定位。')
             return self.find({'by':'xpath','value':fallback['path']})
         secure=next((n for n in fields if n['secure']),None)
-        plain_fields=[n for n in fields if not n['secure']]
-        account_labels={'账号','account','请输入账号','enter account','邮箱','email','手机号','phone number'}
-        named=[n for n in plain_fields if any(login_flow.normalized(v) in account_labels for v in (n['label'],n.get('hint',''))) or n.get('label','').strip()==config['account'].strip()]
-        plain=named[0] if len(named)==1 else plain_fields[0] if len(plain_fields)==1 else None
-        account=locate('account_selector',plain)
         if preset:
-            account_selector=config.get('account_selector') or {}
-            if not account_selector.get('value') and plain:account_selector={'by':'xpath','value':plain['path']}
-            login_flow.fill_account(self,config['account'],account_selector)
+            login_flow.fill_account(self,config['account'],config.get('account_selector'))
             login_flow.ensure_password(self)
             # App 在账号框首次失焦时会强制回退验证码模式（_onAccountFocusChanged）。
             # 先点一次密码框消耗掉这次回退，再重新切换密码登录，之后输入才稳定。
@@ -429,13 +429,17 @@ class Explorer:
                     if not login_flow.password_field(nodes):
                         self.log('首次聚焦密码框触发模式回退，重新切换密码登录。')
                         login_flow.ensure_password(self)
-        else:self.type(account,config['account'],plain)
+        else:
+            plain=login_flow.account_field(nodes,config['account'])
+            self.type(locate('account_selector',plain),config['account'],plain)
         nodes=parse_ui(self.source())
         fields=[n for n in nodes if n['editable']]
         secure=next((n for n in fields if n['secure']),None)
         if preset:
             secure=login_flow.password_field(nodes)
-            if secure:self.log('准备输入密码框：'+(secure['label'] or secure['kind'])+' bounds='+secure['bounds']+' secure='+str(secure['secure']))
+            if secure:
+                secure=dict(secure,login_field_id='login-password')
+                self.log('已定位密码输入框，准备填写。')
         password=locate('password_selector',secure)
         self.login_entry_evidence={'password_masked':bool(secure and secure['secure']),'account_verified':preset}
         self.type(password,config['password'],secure)
@@ -462,6 +466,9 @@ class Explorer:
             self.log('已确认登录接口业务成功回调；页面已离开登录表单。')
             return {'status':'confirmed','confirmation':'login_api_success_callback'}
         nodes=parse_ui(self.source())
+        if preset and login_flow.close_release_notice(self,nodes):
+            time.sleep(.5)
+            nodes=parse_ui(self.source())
         submit=next((n for n in nodes if n['clickable'] and re.fullmatch(r'登录|登 录|登入|登錄|login|log in|sign in',n['label'].strip(),re.I)),None)
         if preset:login_flow.agree_checkbox(self)
         # Checkbox taps and keyboard dismissal can rebuild Flutter semantics.
@@ -488,6 +495,7 @@ class Explorer:
             self.call('POST',self.base+'/element/'+button+'/click',{})
         deadline=time.monotonic()+60
         last_diag=0
+        picker_seen=False;store_selected=False
         while time.monotonic()<deadline:
             if self.stopped():raise LoginBlocked('登录验证已停止。')
             if use_probe:
@@ -517,8 +525,18 @@ class Explorer:
                 time.sleep(.5)
                 continue
             try:
+                nodes=parse_ui(self.source())
+                if preset and login_flow.close_release_notice(self,nodes):
+                    time.sleep(.5);continue
                 if preset:login_flow.agree_dialog(self)
-                if not ui_ready():
+                if preset and login_flow.login_store_picker(nodes):
+                    picker_seen=True
+                    ui_previous=None;ui_stable=0
+                    if not store_selected:
+                        store_selected=login_flow.enter_login_store(self,nodes,getattr(self,'login_store_options',()))
+                        if store_selected:deadline=max(deadline,time.monotonic()+15)
+                    time.sleep(.5);continue
+                if not ui_ready(nodes):
                     time.sleep(.5);continue
                 self.log('登录后页面状态已连续确认；未验证接口业务码。')
                 return {'status':'confirmed','confirmation':'configured_element','verification_level':'ui','backend_verified':False}
@@ -540,6 +558,8 @@ class Explorer:
                 self.log('登录未完成诊断（不含输入内容）：'+str(diagnostic))
             except Exception:pass
             raise LoginBlocked('60 秒内未收到登录接口成功结果，未继续探索；请检查账号、网络或二次验证。')
+        if picker_seen and not store_selected:raise LoginBlocked('登录后停在门店选择页，未找到可进入的用例门店。')
+        if store_selected:raise LoginBlocked('已点击登录门店，未能确认进入登录后页面。')
         raise LoginBlocked('未在 60 秒内确认登录后唯一页面标识。可能需要验证码、二次验证或账号配置有误；未继续探索。')
 
     BUILTIN_STEP_ALIASES={'我的':['我的','Mine','My'],'通用设置':['通用设置','Common setting','General settings','Settings'],'语言':['语言','Language','Langue','Idioma','Sprache','言語','언어','Ngôn ngữ','Lingua']}

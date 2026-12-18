@@ -3,6 +3,28 @@ from unittest.mock import Mock,patch
 import automation, hybrid_webview, case_runner
 
 class HybridTests(unittest.TestCase):
+    def test_storefront_selection_can_pick_a_candidate_after_the_first(self):
+        e=self.explorer()
+        e.stopped=lambda:False
+        web=hybrid_webview.WebView(e)
+        options=[{'store_id':'11','store':'门店甲'},{'store_id':'22','store':'门店乙'}]
+        web.js=Mock(return_value={'ready':True,'candidates':options})
+        with patch.object(hybrid_webview.random,'choice',return_value=options[1]) as choose:
+            result=web.perform({'action':'web_select_storefront_store','text':'问题门店'})
+        choose.assert_called_once_with(options)
+        self.assertEqual(result['store_id'],'22')
+        self.assertEqual(web.js.call_args.args[1],['问题门店'])
+        self.assertTrue(web.js.call_args.kwargs['read_only'])
+
+    def test_storefront_plan_requires_selection_before_using_store_data(self):
+        choose={'action':'web_select_storefront_store','text':'问题门店'}
+        search={'action':'web_input','by':'css','value':'input[type=search]','text':'${storefront_store}'}
+        verify={'action':'web_assert','by':'xpath','value':'//article[@data-store-id=${storefront_store_id}]'}
+        case_runner.validate_plan({'steps':[choose,search,verify]})
+        for steps in ([search,choose,verify],[verify,choose,search]):
+            with self.assertRaises(ValueError):
+                case_runner.validate_plan({'steps':steps})
+
     def test_id_click_measures_lookup_and_trigger_without_page_wait(self):
         e=self.explorer()
         web=hybrid_webview.WebView(e)
@@ -234,6 +256,15 @@ process.stdout.write(JSON.stringify({result,clicked}));
         web.perform=Mock()
         self.assertTrue(web.return_to_address_list(lambda:False,lambda _:None))
         web.perform.assert_called_once_with({'action':'web_input','by':'css','value':'input[type="search"]','text':''})
+
+    def test_address_recovery_closes_photo_preview_once_before_reusing_list(self):
+        e=self.explorer()
+        web=hybrid_webview.WebView(e)
+        state={'route':'#/storeAddressManage','ready':True}
+        preview={**state,'previewClose':{automation.ELEMENT:'close'}}
+        web.js=Mock(side_effect=[preview,preview,state])
+        self.assertTrue(web.return_to_address_list(lambda:False,lambda _:None))
+        e.call.assert_called_once_with('POST','/session/test/element/close/click',{})
 
     def test_storefront_guard_only_releases_preparation_controls(self):
         step={'action':'web_tap','by':'css','value':'button'}

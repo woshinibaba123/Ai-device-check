@@ -1,10 +1,13 @@
 """Prepare case login boundaries without exporting credentials."""
 import time
-import automation,login_flow
+import automation,login_flow,popup_handler,runtime_metrics
+
+class ModuleLoginAlreadyBlocked(automation.LoginBlocked):
+    pass
 
 
 def open_login_by_logout(explorer, sleep):
-    """Use only the in-app logout route and its confirmed dialog."""
+    """Restore the login page, using confirmed logout for signed-in accounts."""
     package=explorer.app_package
     routes=(
         ('account-logout', {'退出账号','退出帐号','退出帳號','退出登录','登出','log out','logout'}),
@@ -29,10 +32,17 @@ def open_login_by_logout(explorer, sleep):
     reopened=False
     confirmed=False
     dismissed_config=False
+    entered_store=False
+    backed_from=set()
     for _ in range(12):
         if explorer.stopped():raise automation.LoginBlocked('登录前流程已停止')
         nodes=[n for n in automation.parse_ui(explorer.settled_source())
                if not n['package'] or n['package']==package]
+        if login_flow.close_release_notice(explorer,nodes):
+            sleep(.5);continue
+        if login_flow.login_store_picker(nodes):
+            if not entered_store:entered_store=login_flow.enter_login_store(explorer,nodes)
+            sleep(.5);continue
         if any(n['id']=='login-config-confirm' for n in nodes):
             if not dismissed_config:
                 explorer.back(nodes)
@@ -60,57 +70,121 @@ def open_login_by_logout(explorer, sleep):
                 touched.add(identifier)
                 break
         else:
+            ids={n['id'] for n in nodes}
+            auth_subpage=ids & {
+                'register-robot-number','register-robot-next',
+                'staff-login-robot-number','staff-login-next',
+                'robot-scan-instructions','login-config-country',
+            }
+            if auth_subpage and not touched and not popup_handler.modal_present(nodes):
+                page=frozenset(auth_subpage)
+                if page not in backed_from and len(backed_from)<3:
+                    backed_from.add(page)
+                    explorer.back(nodes)
+                    sleep(.5)
+                    continue
             if touched or reopened:
                 sleep(.5)
                 continue
+            explorer.log('应用内未找到可用的登录返回或退出路径，重新打开 App。')
+            runtime_metrics.emit('app_reopen',reason='login_entry_unavailable')
             explorer.call('POST',explorer.base+'/appium/device/terminate_app',{'appId':package})
             explorer.call('POST',explorer.base+'/appium/device/activate_app',{'appId':package})
             reopened=True
     raise automation.LoginBlocked('未能通过 App 内退出登录到达登录页，请检查当前页面或手动退出后重试')
 
 
-def install_app_logout(explorer, login_cfg, log, sleep, language=None):
-    """Keep installed app data; finish business cases before leaving the session."""
+def install_app_logout(explorer, login_cfg, log, sleep, language=None, accounts=None):
+    """Prepare each module using a verified in-app account transition."""
     explorer.home_cases_before_logout=True
     explorer.test_credentials={key:login_cfg.get(key,'') for key in ('account','password')}
+    session_account=None
     home_prepared=False
+    failed_accounts={}
 
-    def prepare(state):
-        nonlocal home_prepared
+    def prepare(state, account=None):
+        nonlocal session_account, home_prepared
+        cfg=accounts.get(account,login_cfg) if accounts and account else login_cfg
+        explorer.test_credentials={key:cfg.get(key,'') for key in ('account','password')}
         explorer.auth_case_active=state!='home'
+        if state=='login_config':
+            raise automation.LoginBlocked('此用例要求首次启动配置页；退出登录只能恢复普通登录页')
         if state=='login':
+            session_account=None
+            home_prepared=False
             log('通过 App 内退出登录准备登录页，保留已安装应用的数据。')
             open_login_by_logout(explorer,sleep)
-        elif state=='login_config':
-            raise automation.LoginBlocked('此用例要求首次启动配置页；退出登录只能恢复普通登录页')
-        elif not home_prepared:
-            result=explorer.login(login_cfg)
+            return
+        target=cfg.get('account')
+        if accounts and target in failed_accounts:
+            raise ModuleLoginAlreadyBlocked('本轮已记录此测试账号的登录失败：'+failed_accounts[target])
+        if home_prepared and session_account==target:
+            if not accounts or not login_flow.is_login_page(
+                    automation.parse_ui(explorer.source()), explorer.app_package):
+                return
+        explorer.auth_case_active=True
+        try:
+            if accounts and session_account!=target:
+                session_account=None
+                home_prepared=False
+                log('为当前模块切换测试账号，先通过 App 内退出登录。')
+                open_login_by_logout(explorer,sleep)
+            result=explorer.login(cfg)
             explorer.login_result=result
+            if accounts and (result.get('status')!='confirmed' or result.get('confirmation')=='existing_session_ui'):
+                raise automation.LoginBlocked('未确认模块账号完成登录，当前用例未执行')
             if result.get('status')=='confirmed':login_flow.wait_post_login(explorer,sleep)
             login_flow.dismiss_onboarding(explorer)
             if language and language.get('phase','after_login')=='after_login':
                 explorer.switch_language(language)
+            session_account=target
             home_prepared=True
+        except automation.LoginBlocked as error:
+            if accounts and target and not explorer.stopped():
+                failed_accounts[target]=automation.redact(error,explorer.secrets)
+            raise
+        finally:
+            explorer.auth_case_active=False
 
+    def invalidate():
+        nonlocal session_account, home_prepared
+        session_account=None
+        home_prepared=False
+
+    prepare.invalidate=invalidate
     explorer.prepare_test_case=prepare
 
 
-def install(explorer,login_cfg,reset_test_app,log,sleep,language=None):
+def install(explorer,login_cfg,reset_test_app,log,sleep,language=None,accounts=None):
+    if accounts:
+        install_app_logout(explorer,login_cfg,log,sleep,language,accounts)
+        prepare_module_home=explorer.prepare_test_case
     dirty={'value':True}
     explorer.test_credentials={k:login_cfg.get(k,'') for k in ('account','password')}
-    def prepare(state):
+    session={'account':None}
+
+    def sign_in(cfg):
+        explorer.test_credentials={k:cfg.get(k,'') for k in ('account','password')}
+        result=explorer.login(cfg)
+        explorer.login_result=result
+        if result.get('status')!='confirmed':raise automation.LoginBlocked('登录后用例需要已配置的有效测试账号密码')
+        login_flow.wait_post_login(explorer,sleep)
+        login_flow.dismiss_onboarding(explorer)
+        if language:explorer.switch_language(language)
+        session['account']=cfg.get('account')
+        dirty['value']=False
+
+    def prepare(state, account=None):
+        cfg=accounts.get(account,login_cfg) if accounts and account else login_cfg
         explorer.auth_case_active=state!='home'
         if state=='home':
-            if dirty['value']:
-                result=explorer.login(login_cfg)
-                explorer.login_result=result
-                if result.get('status')!='confirmed':raise automation.LoginBlocked('登录后用例需要已配置的有效测试账号密码')
-                login_flow.wait_post_login(explorer,sleep)
-                login_flow.dismiss_onboarding(explorer)
-                if language:explorer.switch_language(language)
-                dirty['value']=False
+            if accounts:
+                prepare_module_home(state,account)
+                return
+            if dirty['value']:sign_in(login_cfg)
             return
         reset_test_app();dirty['value']=True
+        if accounts:prepare_module_home.invalidate()
         log('准备独立登录测试起点：'+state+'；重置当前源码测试副本的本地数据，不提交业务数据')
         if state=='login':
             login_flow.prepare(explorer)
