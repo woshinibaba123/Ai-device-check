@@ -9,6 +9,8 @@ import subprocess
 from pathlib import Path
 import automation
 import runtime_metrics
+import location_probe
+from contextlib import nullcontext
 
 class H5InputMismatch(AssertionError):
     """Input was attempted, but its actual value did not match locally."""
@@ -23,6 +25,7 @@ class WebViewContextTimeout(RuntimeError):
     """Appium may still be processing the switch after the client timed out."""
 
 WEB_ACTIONS={'web_tap','web_assert','web_input','web_assert_input','web_back','web_save','web_observe','web_drag','web_address_confirm','web_select_storefront_store'}
+STORE_AUDIT_ENTRY='[data-testid="store-audit-open-store"]'
 
 
 def driver_path(root,device=None):
@@ -124,6 +127,10 @@ const targets=()=>[...document.querySelectorAll('body *')].filter(e=>visible(e)&
 
 class AddressValidationIncomplete(RuntimeError):
     """Address validation did not reach a confirmed state."""
+
+
+class StorefrontUnsupported(RuntimeError):
+    """The selected store does not support storefront photo changes."""
 
 
 class DOMTargetMissing(AssertionError):
@@ -365,7 +372,7 @@ const candidates=[...document.querySelectorAll('article[data-store-id]')].filter
   const button=row.querySelector('button[data-testid="store-address-change-storefront-photo"]');
   const name=row.querySelector('[data-testid="store-address-store-name"],.store-address-page__store-name');
   const store=name?.textContent.trim();
-  if(!row.dataset.storeId||!store||store===arguments[0]||!empty||!visible(empty)||
+  if(!row.dataset.storeId||row.dataset.storeId.startsWith('S')||!store||store===arguments[0]||!empty||!visible(empty)||
      !button||button.disabled||!visible(button))return [];
   return [{store_id:row.dataset.storeId,store}];
 });
@@ -509,8 +516,25 @@ return {ready:picker.mapStatus==='ready'&&selected?.resolution==='resolved'&&!!s
         if step.get('address_test_ids'):
             from address_selectors import for_device
             step=for_device(step)
-        target_script=DEBUG_OVERLAY_SETUP+DOM_TARGETS+'''const [by,value,clickable,writingInput,draggingMap,addressFormTap,firstMatch,searchStore,mapSelection]=arguments;
+        if action=='web_input' and step.get('restore_storefront_search'):
+            deadline=time.monotonic()+10
+            while not self.e.stopped() and time.monotonic()<deadline:
+                ready=self.js(DOM_TARGETS+"""
+if(location.hash.split('?')[0]!=='#/storeAddressManage'||activeDialog)return false;
+const fields=[...document.querySelectorAll(arguments[0])].filter(visible);
+if(fields.length!==1||!fields[0].matches('input[type="search"]'))return false;
+fields[0].scrollIntoView({block:'center',inline:'nearest'});
+return true;
+""",[step['value']])
+                if ready is True:break
+                time.sleep(.25)
+            else:
+                from case_runner import CaseBlocked
+                if self.e.stopped():raise CaseBlocked('用户停止')
+                raise CaseBlocked('门头照保存后未恢复门店列表搜索框，无法重新查询确认')
+        target_script=DEBUG_OVERLAY_SETUP+DOM_TARGETS+'''const [by,value,clickable,writingInput,draggingMap,addressFormTap,firstMatch,searchStore,mapSelection,storeAuditEntry]=arguments;
 if(addressFormTap&&(location.hash.split('?')[0]!=='#/storeAddressManage/edit'||activeDialog))return {count:0};
+if(storeAuditEntry&&(location.hash.split('?')[0].replace(/[/]+$/,'')!=='#/staffAccountManage'||activeDialog))return {count:0};
 const picker=draggingMap?document.querySelector('.location-picker')?.__vue__:null;
 if(picker&&typeof picker.mapStatus==='string'&&picker.mapStatus!=='ready')return {count:0};
 let found=[];
@@ -521,15 +545,20 @@ if(searchStore)found=found.filter(e=>e.closest('.store-address-page__card')&&tex
 const selectorMatches=found.length;
 if(mapSelection)found=found.filter(e=>!e.disabled&&e.getAttribute('aria-disabled')!=='true'&&getComputedStyle(e).pointerEvents!=='none');
 found=found.filter(e=>visible(e)&&(!writingInput||!activeDialog||activeDialog.contains(e)));found=found.filter(e=>!found.some(c=>c!==e&&e.contains(c)));
+if(storeAuditEntry)found=found.filter(e=>!e.disabled&&e.getAttribute('aria-disabled')!=='true'
+  &&e.closest('[data-testid="staff-account-store-row"]')?.dataset.storeId?.trim()).slice(0,1);
 if(!found.length||found.length!==1&&!firstMatch)return {count:found.length,selectorMatches};
 const e=found[0], route=location.hash.split('?')[0];
 const storefrontEntry=route==='#/storeAddressManage'&&e.matches('button[type="button"][data-testid="store-address-change-storefront-photo"]')&&
   !!e.closest('article[data-testid="store-address-row"]')&&!activeDialog;
+const storefrontUnsupported=storefrontEntry&&(
+  e.closest('article').dataset.storeId?.startsWith('S')||
+  e.classList.contains('store-address-page__edit-unavailable'));
 const storefrontPicker=route==='#/storeAddressManage'&&
   e.matches('button[data-testid="store-address-select-storefront-file"],button[data-testid="store-address-take-storefront-photo"]')&&
   !!e.closest('.store-address-page__photo-preview');
 return {count:found.length,element:e,debug_switch_hidden:hiddenDebugSwitches>0,secure:e.type==='password',label:text(e),
-  storefront_entry:storefrontEntry,storefront_picker:storefrontPicker,
+  storefront_entry:storefrontEntry,storefront_unsupported:!!storefrontUnsupported,storefront_picker:storefrontPicker,
   address_validation:route==='#/storeAddressManage/edit'&&e.matches('.lp-manual button[type=submit].lp-primary')&&text(e)==='提交并校验',
   editable:['INPUT','TEXTAREA'].includes(e.tagName),maxlength:e.maxLength,value:['INPUT','TEXTAREA'].includes(e.tagName)?e.value:null};'''
         address_form_tap=action=='web_tap' and step.get('require_address_editor') is True
@@ -541,6 +570,8 @@ return {count:found.length,element:e,debug_switch_hidden:hiddenDebugSwitches>0,s
             target_args.append(' '.join(search_lookup[0].split()))
         if action=='web_tap' and step.get('map_keyword'):
             target_args.extend([None,True])
+        if action=='web_tap' and step.get('by')=='css' and step['value']==STORE_AUDIT_ENTRY:
+            target_args[7:]=[None,False,True]
         ids=list(dict.fromkeys(re.findall(r'data-testid\s*=\s*["\']([a-zA-Z0-9_-]+)["\']',step['value'])))
         measure=bool(ids and action in ('web_tap','web_input','web_drag','web_save'))
         started=time.monotonic() if measure else None
@@ -612,6 +643,8 @@ return {count:items.length,labels:items.slice(0,5).map(e=>text(e).slice(0,128))}
                     raise DOMTargetMissing(f'地图搜索返回 {count} 条，但未找到匹配的可点击选点（{detail}）。候选：{labels}')
             raise DOMTargetMissing('H5 DOM 未找到目标：'+step['value'])
         if info.get('count')!=1 and not observing:raise AssertionError('H5 控件未唯一匹配：'+step['value']+'（'+str(info.get('count',0))+' 个）')
+        if action=='web_tap' and info.get('storefront_unsupported'):
+            raise StorefrontUnsupported('用例指定门店不支持上传门头照，未打开上传弹窗')
         located=time.monotonic() if measure else None
         timing={}
         def mark_triggered():
@@ -653,15 +686,17 @@ return {count:items.length,labels:items.slice(0,5).map(e=>text(e).slice(0,128))}
             saved=__import__('save_outcomes').nonblocking(web_save.perform)(self,step,eid,on_click=mark_triggered)
             return {**saved,**timing}
         if action=='web_tap':
-            try:
-                self.e.call('POST',self.e.base+'/element/'+eid+'/click',{})
-            except RuntimeError as error:
-                if 'element not interactable' not in str(error).lower():
-                    raise
-                # The driver explicitly rejected interaction; no click was sent.
-                # Bring this exact, previously resolved element into view once.
-                self.js("arguments[0].scrollIntoView({block:'center',inline:'nearest'});",[element])
-                self.e.call('POST',self.e.base+'/element/'+eid+'/click',{})
+            probe=location_probe.observe(self,element,timing) if step.get('_observe_location') else nullcontext()
+            with probe:
+                try:
+                    self.e.call('POST',self.e.base+'/element/'+eid+'/click',{})
+                except RuntimeError as error:
+                    if 'element not interactable' not in str(error).lower():
+                        raise
+                    # The driver explicitly rejected interaction; no click was sent.
+                    # Bring this exact, previously resolved element into view once.
+                    self.js("arguments[0].scrollIntoView({block:'center',inline:'nearest'});",[element])
+                    self.e.call('POST',self.e.base+'/element/'+eid+'/click',{})
             mark_triggered()
         elif action=='web_assert' and step.get('text') and step['text'] not in info.get('label',''):
             raise AssertionError('H5 页面未出现预期文字：'+step['text'])

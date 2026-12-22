@@ -102,17 +102,28 @@ def capture_media(explorer, kind, cleanup):
     completed=False
     colors=secrets.SystemRandom().sample(PALETTE,4)
     try:
-        if kind == 'album':
-            remote = '/sdcard/DCIM/DeviceCheckTests/storefront-'+uuid.uuid4().hex+'.jpg'
-            transport.run(['shell', 'mkdir', '-p', '/sdcard/DCIM/DeviceCheckTests'])
-            with tempfile.TemporaryDirectory() as folder:
-                local = Path(folder)/'storefront.jpg'
-                fixture(colors).save(local, quality=95)
-                transport.run(['push', str(local), remote])
-            transport.run(['shell','am','broadcast','-a','android.intent.action.MEDIA_SCANNER_SCAN_FILE','-d','file://'+remote])
         with hybrid_webview.WebView(explorer) as web:
+            picker_deadline=time.monotonic()+5
+            while not explorer.stopped() and time.monotonic()<picker_deadline:
+                ready=web.js("""const button=document.querySelector(
+  '.store-address-page__photo-preview [data-testid="'+arguments[0]+'"]');
+return !!(button && !button.disabled && button.getClientRects().length);""",[CHOICES[kind]],read_only=True)
+                if ready is True:break
+                transport.control.sleep(.25)
+            else:
+                from case_runner import CaseBlocked
+                if explorer.stopped():raise CaseBlocked('用户停止')
+                raise CaseBlocked('门头照上传弹窗未就绪，未打开系统'+('相册' if kind=='album' else '相机'))
             previous_preview=web.js("""return document.querySelector(
   '.store-address-page__photo-preview img[src^="blob:"]')?.src || '';""",read_only=True)
+            if kind == 'album':
+                remote = '/sdcard/DCIM/DeviceCheckTests/storefront-'+uuid.uuid4().hex+'.jpg'
+                transport.run(['shell', 'mkdir', '-p', '/sdcard/DCIM/DeviceCheckTests'])
+                with tempfile.TemporaryDirectory() as folder:
+                    local = Path(folder)/'storefront.jpg'
+                    fixture(colors).save(local, quality=95)
+                    transport.run(['push', str(local), remote])
+                transport.run(['shell','am','broadcast','-a','android.intent.action.MEDIA_SCANNER_SCAN_FILE','-d','file://'+remote])
             launched=True
             web.perform({'action':'web_tap','by':'css','value':'[data-testid="'+CHOICES[kind]+'"]'},
                         allow_storefront_picker=True)

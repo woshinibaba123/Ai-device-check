@@ -3,6 +3,7 @@ import json
 from collections import Counter
 from datetime import datetime
 from html import escape
+from case_workbook import result_label
 
 
 def render(job):
@@ -19,12 +20,16 @@ def render(job):
     checks=(job.get('ai_operator') or {}).get('coverage',[])
     cases=job.get('case_results')
     if cases is not None:
-        counts=Counter(case.get('result') for case in cases)
-        metrics=[(len(cases),'已记录用例'),(counts['pass'],'用例通过'),(counts['fail'],'用例失败'),
-                 (counts['blocked'],'执行受阻'),(counts['skip'],'用例跳过'),
+        counts=Counter(map(result_label,cases))
+        metrics=[(len(cases),'已记录用例'),(counts['通过'],'用例通过'),(counts['断言失败'],'断言失败'),
+                 (counts['失败'],'其他失败'),(counts['数据不足'],'数据不足'),(counts['步骤不完整'],'步骤不完整'),(counts['部分执行'],'部分执行'),(counts['执行受阻'],'执行受阻'),
+                 (counts['未执行']+counts['已停止'],'未执行或已停止'),(counts['跳过'],'用例跳过'),
                  (sum(bool(case.get('review_items')) for case in cases),'含复核项'),
                  (sum(len(case.get('steps',[])) for case in cases),'已记录步骤'),(len(events),'接口调用')]
+        generation=job.get('generation_summary')
         stats_note=''
+        if generation and generation.get('status')!='done':
+            stats_note=f'<p><strong>AI 生成未完整结束</strong>，已记录 {e(generation.get("recorded"))} 条，仅展示已取得的结果。</p>'
     elif checks:
         observed=sum(c.get('status')=='observed' for c in checks)
         blocked=sum(c.get('status')=='blocked' for c in checks)
@@ -68,11 +73,9 @@ def render(job):
     execution_html=f'<section><h2>执行步骤 · {len(steps)} 项</h2><p>自动化处理耗时包含页面观察、AI 识别与决策、定位和操作执行。</p><table><thead><tr><th>#</th><th>步骤与执行说明</th><th>自动化处理耗时</th></tr></thead><tbody>{"".join(rows)}</tbody></table></section>'
     if cases is not None:
         case_rows=[]
-        labels={'pass':'通过','fail':'失败','blocked':'执行受阻','skip':'跳过','review':'待复核'}
         for case in cases:
-            result=case.get('result','')
             case_rows.append(f'<tr><td>{e(case.get("id"))}</td><td>{e(case.get("title"))}</td>'
-                             f'<td>{e(labels.get(result,result))}</td><td>{len(case.get("steps",[]))}</td>'
+                             f'<td>{e(result_label(case))}</td><td>{len(case.get("steps",[]))}</td>'
                              f'<td>{e(case.get("reason"))}</td></tr>')
         execution_html=(f'<section><h2>用例执行结果 · {len(cases)} 条</h2><table><thead>'
                         '<tr><th>用例</th><th>标题</th><th>判定</th><th>已记录步骤</th><th>原因</th></tr>'

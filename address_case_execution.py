@@ -30,6 +30,56 @@ def card(store):
             xpath_literal(store)+']]')
 
 
+STORE_LINE = re.compile(r'^[ \t]*(?:【\d+】[ \t]*)?测试门店[ \t]*[：:][ \t]*([^\r\n]*)', re.M)
+
+
+def bind_test_store(plan, data):
+    """Bind one store after rebuilding and scoping the address workflow."""
+    targets = {name.strip() for name in STORE_LINE.findall(data) if name.strip()}
+    if not targets:
+        return plan
+    steps = plan['steps']
+    fields = {SEARCH_FIELD, '[data-testid="store-address-search"]'}
+    if not any('store-address-' in s.get('value', '') or s.get('value') == '门店地址管理'
+               for s in steps):
+        return plan
+    sources = {s['text'] for s in steps if s['action'] == 'web_input'
+               and s.get('value') in fields and s.get('text')}
+    if not sources or sources == {'${storefront_store}'}:
+        return plan
+    if len(targets) != 1 or len(sources) != 1:
+        raise ValueError('测试门店或搜索目标不唯一，请核对测试数据和运行步骤')
+    old, new = next(iter(sources)), next(iter(targets))
+    if old == new:
+        return plan
+    if '${' in new or '${' in old:
+        raise ValueError('测试门店需要明确的门店名称')
+    literals = [xpath_literal(old)]
+    if '"' not in old:
+        literals.append('"' + old + '"')
+    comparison = re.compile(r'(normalize-space\(\s*\.?\s*\)\s*=\s*)(?:'
+                            + '|'.join(map(re.escape, literals)) + ')')
+
+    def bind(step):
+        value = step.get('value', '')
+        if not step['action'].startswith('web_'):
+            return step
+        if step.get('by', 'text') == 'text' and value == old:
+            return {**step, 'value': new}
+        if value not in fields and 'store-address-' not in value:
+            return step
+        if step.get('by') == 'xpath':
+            value, count = comparison.subn(lambda m: m[1] + xpath_literal(new), value)
+            if not count and ('store-address-row' in value or 'store-address-page__card' in value):
+                raise ValueError('无法确认门店行与搜索名称一致，请核对运行步骤')
+        result = {**step, 'value': value}
+        if step.get('text') == old and (value in fields or step['action'] in ('web_assert', 'web_observe')):
+            result['text'] = new
+        return result
+
+    return {**plan, 'steps': [bind(s) for s in steps], 'requires': [bind(s) for s in plan['requires']]}
+
+
 def scope_plan(plan):
     steps=[]
     store=''

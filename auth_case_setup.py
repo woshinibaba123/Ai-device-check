@@ -1,9 +1,22 @@
 """Prepare case login boundaries without exporting credentials."""
 import time
-import automation,login_flow,popup_handler,runtime_metrics
+import runtime_metrics
+import automation,login_flow,popup_handler
 
 class ModuleLoginAlreadyBlocked(automation.LoginBlocked):
     pass
+
+
+class LoginPageRecoveryBlocked(automation.LoginBlocked):
+    def __init__(self, message, nodes):
+        super().__init__(message)
+        self.page_signature=automation.signature(nodes)
+
+
+def recovery_source(explorer):
+    token=runtime_metrics.settled_source_reason.set('login_recovery')
+    try:return explorer.settled_source()
+    finally:runtime_metrics.settled_source_reason.reset(token)
 
 
 def open_login_by_logout(explorer, sleep):
@@ -29,20 +42,32 @@ def open_login_by_logout(explorer, sleep):
         return candidates[0] if candidates else None
 
     touched=set()
-    reopened=False
     confirmed=False
     dismissed_config=False
     entered_store=False
     backed_from=set()
+    previous=None
+    repeats=0
     for _ in range(12):
         if explorer.stopped():raise automation.LoginBlocked('登录前流程已停止')
-        nodes=[n for n in automation.parse_ui(explorer.settled_source())
+        nodes=[n for n in automation.parse_ui(recovery_source(explorer))
                if not n['package'] or n['package']==package]
+        current=automation.signature(nodes)
+        repeats=repeats+1 if current==previous else 0
+        previous=current
+        if repeats>=2:break
         if login_flow.close_release_notice(explorer,nodes):
             sleep(.5);continue
         if login_flow.login_store_picker(nodes):
             if not entered_store:entered_store=login_flow.enter_login_store(explorer,nodes)
             sleep(.5);continue
+        # The data-center picker can cover the configuration dialog.
+        if any(n['id'].startswith('login-data-center-option-') for n in nodes):
+            if 'data-center-picker' not in backed_from:
+                explorer.back(nodes)
+                backed_from.add('data-center-picker')
+            sleep(.5)
+            continue
         if any(n['id']=='login-config-confirm' for n in nodes):
             if not dismissed_config:
                 explorer.back(nodes)
@@ -76,22 +101,21 @@ def open_login_by_logout(explorer, sleep):
                 'staff-login-robot-number','staff-login-next',
                 'robot-scan-instructions','login-config-country',
             }
-            if auth_subpage and not touched and not popup_handler.modal_present(nodes):
-                page=frozenset(auth_subpage)
+            report_webview='report' in ids and any('WebView' in node['kind'] for node in nodes)
+            if (auth_subpage or report_webview) and not touched and not popup_handler.modal_present(nodes):
+                page=automation.signature(nodes)
                 if page not in backed_from and len(backed_from)<3:
                     backed_from.add(page)
                     explorer.back(nodes)
                     sleep(.5)
                     continue
-            if touched or reopened:
-                sleep(.5)
-                continue
-            explorer.log('应用内未找到可用的登录返回或退出路径，重新打开 App。')
-            runtime_metrics.emit('app_reopen',reason='login_entry_unavailable')
-            explorer.call('POST',explorer.base+'/appium/device/terminate_app',{'appId':package})
-            explorer.call('POST',explorer.base+'/appium/device/activate_app',{'appId':package})
-            reopened=True
-    raise automation.LoginBlocked('未能通过 App 内退出登录到达登录页，请检查当前页面或手动退出后重试')
+            sleep(.5)
+    # Record structural evidence only. Labels and input values may contain
+    # account information or other user data.
+    control_ids=list(dict.fromkeys(node['id'] for node in nodes if node['id']))
+    detail='、'.join(control_ids[:12]) if control_ids else '未读取到控件 ID'
+    raise LoginPageRecoveryBlocked(
+        '未能在 App 内恢复登录页；当前页面控件：'+detail,nodes)
 
 
 def install_app_logout(explorer, login_cfg, log, sleep, language=None, accounts=None):
@@ -101,6 +125,24 @@ def install_app_logout(explorer, login_cfg, log, sleep, language=None, accounts=
     session_account=None
     home_prepared=False
     failed_accounts={}
+    failed_recovery=None
+
+    def recover_login_page():
+        nonlocal failed_recovery
+        if failed_recovery is not None and not explorer.stopped():
+            snapshot=explorer.source() if isinstance(explorer,automation.Explorer) else recovery_source(explorer)
+            nodes=[node for node in automation.parse_ui(snapshot)
+                   if not node['package'] or node['package']==explorer.app_package]
+            signature,reason=failed_recovery
+            if automation.signature(nodes)==signature:
+                raise ModuleLoginAlreadyBlocked('当前页面仍无法恢复登录页：'+reason)
+        failed_recovery=None
+        try:
+            open_login_by_logout(explorer,sleep)
+        except LoginPageRecoveryBlocked as error:
+            failed_recovery=(error.page_signature,automation.redact(error,explorer.secrets))
+            raise
+
 
     def prepare(state, account=None):
         nonlocal session_account, home_prepared
@@ -113,7 +155,7 @@ def install_app_logout(explorer, login_cfg, log, sleep, language=None, accounts=
             session_account=None
             home_prepared=False
             log('通过 App 内退出登录准备登录页，保留已安装应用的数据。')
-            open_login_by_logout(explorer,sleep)
+            recover_login_page()
             return
         target=cfg.get('account')
         if accounts and target in failed_accounts:
@@ -128,7 +170,7 @@ def install_app_logout(explorer, login_cfg, log, sleep, language=None, accounts=
                 session_account=None
                 home_prepared=False
                 log('为当前模块切换测试账号，先通过 App 内退出登录。')
-                open_login_by_logout(explorer,sleep)
+                recover_login_page()
             result=explorer.login(cfg)
             explorer.login_result=result
             if accounts and (result.get('status')!='confirmed' or result.get('confirmation')=='existing_session_ui'):
@@ -140,17 +182,25 @@ def install_app_logout(explorer, login_cfg, log, sleep, language=None, accounts=
             session_account=target
             home_prepared=True
         except automation.LoginBlocked as error:
-            if accounts and target and not explorer.stopped():
+            if (accounts and target and not explorer.stopped()
+                    and not isinstance(error,(LoginPageRecoveryBlocked,ModuleLoginAlreadyBlocked))):
                 failed_accounts[target]=automation.redact(error,explorer.secrets)
             raise
         finally:
             explorer.auth_case_active=False
 
     def invalidate():
-        nonlocal session_account, home_prepared
+        nonlocal session_account, home_prepared, failed_recovery
+        failed_recovery=None
         session_account=None
         home_prepared=False
 
+    def account_confirmed(binding):
+        config=accounts.get(binding) if accounts and binding else None
+        return bool(config and config.get('account') and home_prepared
+                    and session_account==config['account'])
+
+    prepare.account_confirmed=account_confirmed
     prepare.invalidate=invalidate
     explorer.prepare_test_case=prepare
 
@@ -201,4 +251,7 @@ def install(explorer,login_cfg,reset_test_app,log,sleep,language=None,accounts=N
             if len(agree)==1:explorer.tap(agree[0])
             sleep(.5)
         raise automation.LoginBlocked('未到达独立登录前配置页，未执行当前用例')
+    if accounts:
+        prepare.account_confirmed=prepare_module_home.account_confirmed
+        prepare.invalidate=prepare_module_home.invalidate
     explorer.prepare_test_case=prepare

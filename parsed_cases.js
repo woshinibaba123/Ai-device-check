@@ -287,6 +287,13 @@
       const draft=field==='test_data'?readDraft(suite.id,c.id):null;
       if(rows>1)input.rows=rows;input.value=draft?.value??(c[field]||'');input.setAttribute('aria-label','编辑用例'+label);
       input.oninput=()=>schedule(c.id,field,input.value);input.onblur=()=>flush().catch(fail);editor.append(l,input);
+      if(field==='test_data'&&c.plan?.steps?.some(s=>s.value==='门店地址管理'||String(s.value).includes('store-address-'))&&
+          c.plan.steps.some(s=>s.action==='web_input'&&
+          (s.value==='[data-testid="store-address-search"]'||s.value==='input[type=search]'||s.value==='input[type="search"]')&&s.text&&!s.text.startsWith('${'))){
+        const hint=document.createElement('small');
+        hint.textContent='门店地址管理用例可单独写一行「测试门店：机器人激活门店02」。运行时替换搜索、断言和点击中的门店名，原 JSON 保留。删除该行即可恢复。';
+        editor.append(hint);
+      }
       if(draft&&draft.base!==(c[field]||'')&&draft.value!==(c[field]||'')){
         const details=document.createElement('details'),summary=document.createElement('summary'),saved=document.createElement('pre');
         summary.textContent='测试数据有较新的已保存版本，输入框显示本机草稿';saved.textContent=c[field]||'';

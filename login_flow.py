@@ -212,11 +212,26 @@ def prepare(explorer):
 
 def agree_checkbox(explorer):
     from automation import parse_ui, LoginBlocked
-    nodes=parse_ui(explorer.source())
-    boxes=[n for n in nodes if 'CheckBox' in n['kind'] or n['kind']=='XCUIElementTypeSwitch']
+    def visible_boxes():
+        return [node for node in parse_ui(explorer.source(), include_disabled=True)
+                if 'CheckBox' in node['kind'] or node['kind']=='XCUIElementTypeSwitch']
+
+    boxes=visible_boxes()
     if len(boxes)>1:raise LoginBlocked('登录页存在多个勾选框，无法确认协议勾选框。')
-    if boxes and not boxes[0]['checked']:
-        explorer.tap(boxes[0]);explorer.log('勾选登录协议。')
+    if not boxes or boxes[0]['checked']:
+        return
+    if not boxes[0]['enabled']:
+        raise LoginBlocked('登录协议勾选框不可用。')
+    explorer.tap(boxes[0])
+    for attempt in range(4):
+        if attempt:
+            time.sleep(.4)
+        boxes=visible_boxes()
+        if len(boxes)==1 and boxes[0]['checked']:
+            explorer.log('已确认登录协议勾选。')
+            return
+    raise LoginBlocked('点击登录协议后未确认勾选状态。')
+
 
 def agree_dialog(explorer):
     from automation import parse_ui
@@ -486,7 +501,8 @@ def fill_account(explorer, account, selector=None):
 
 def login_store_prompt(node):
     return any(prompt in normalized(node['label']) for prompt in (
-        '请选择您要登录的门店','請選擇您要登入的門店','select the store you want to log in'))
+        '请选择您要登录的门店','請選擇您要登入的門店','請選擇您要登錄的門店',
+        'select the store you want to log in'))
 
 
 def login_store_picker(nodes):
@@ -519,12 +535,11 @@ def enter_login_store(explorer,nodes,options=()):
         candidates.extend(n for n in rows if not n['clickable'] and n['bounds']
                           and not any(n['path'].startswith(parent['path']+'/') for parent in candidates))
     preferred,bare=options or ('','')
-    if preferred or bare:
-        matches=[n for n in candidates if n['label'].strip()==(preferred or bare)]
-        if preferred or matches:candidates=matches if len(matches)==1 else []
     if not candidates:return False
-    explorer.log('登录门店选择页：进入'+('用例指定门店。' if preferred else '页面可用门店。'))
-    explorer.tap(candidates[0])
+    matches=[n for n in candidates if n['label'].strip()==(preferred or bare)]
+    selected=matches[0] if len(matches)==1 else candidates[0]
+    explorer.log('登录门店选择页：进入'+('用例指定门店。' if preferred and len(matches)==1 else '页面可用门店。'))
+    explorer.tap(selected)
     return True
 
 
@@ -541,6 +556,7 @@ def wait_post_login(explorer, sleep, timeout=90):
             sleep(.7)
             continue
         if login_store_picker(nodes):
+            if not picker_seen:explorer.log('已识别切换门店页，等待可选门店。')
             picker_seen=True
             if not store_selected:
                 store_selected=enter_login_store(explorer,nodes,getattr(explorer,'login_store_options',()))
@@ -554,3 +570,39 @@ def wait_post_login(explorer, sleep, timeout=90):
         sleep(.7)
     if picker_seen:raise LoginBlocked('登录后停在门店选择页，未能进入门店。')
     raise LoginBlocked('登录接口已确认成功，但登录后的页面持续加载，90 秒内未就绪。')
+
+
+LOGIN_ERRORS = ('用户名或密码错误','账号或密码错误','账号已被锁定','账号不存在')
+
+
+def visible_login_error(nodes):
+    for node in nodes:
+        if node.get('editable') or node.get('secure'):
+            continue
+        text=node.get('label','').strip().rstrip('。！!')
+        if text in LOGIN_ERRORS:
+            return text
+
+
+def login_rejection_reader(reader):
+    """Only return allowlisted errors from this Android process after submission."""
+    if getattr(reader,'platform',None)!='Android' or not reader.adb:
+        return None
+    adb=[reader.adb,'-s',reader.device]
+    pid=reader.command(adb+['shell','pidof','-s',reader.bundle])
+    if not pid['ok'] or not pid['output'].isdigit():
+        return None
+    baseline=reader.command(adb+['shell','date','+%s.%3N'])
+    if not baseline['ok'] or not re.fullmatch(r'\d+\.\d{3}',baseline['output']):
+        return None
+    start=float(baseline['output'])
+    def read():
+        result=reader.command(adb+['logcat','-d','--pid='+pid['output'],'-v','epoch',
+                                   '-t','150','-e','|'.join(LOGIN_ERRORS)])
+        if not result['ok']:return None
+        for line in result['output'].splitlines():
+            stamp=re.match(r'\s*(\d+\.\d+)',line)
+            if stamp and float(stamp[1])>start and re.search(r'login|登录',line,re.I):
+                for message in LOGIN_ERRORS:
+                    if message in line:return message
+    return read

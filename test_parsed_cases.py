@@ -19,6 +19,44 @@ class StoreTests(unittest.TestCase):
         self.source={'path':'/deleted/cases.xlsx','cases':[{'id':'Sheet:2','title':'打开设置','steps':'点击我的','expected':'设置入口存在','priority':'P1','precondition':'当前账号已登录','test_data':'测试值'}]}
         self.result={'excel_plan_id':'a'*32,'binding_schema':excel_plan_cache.VERSION,'cases':[{'id':'Sheet:2','sheet':'Sheet','row':2,'title':'打开设置','plan':self.plan,'business_steps':[{'action':'点击我的','expected':'设置入口存在'}]}]}
         self.suite=self.store.save_generation(self.result,self.source,{'model':'test-model','source':'/project','login':{'password':'SECRET'},'key':'API_SECRET','excel_observation_mode':True})
+    def test_test_store_runtime_override(self):
+        import address_case_execution as address
+        import address_selectors
+        old='机器人激活门店01'
+        new='店 "A" 的 Bob\'s'
+        steps=[{'action':'tap','value':'我的'},{'action':'tap','value':'门店地址管理'},
+               {'action':'web_input','by':'css','value':address.SEARCH_FIELD,'text':old},
+               {'action':'web_assert','by':'xpath','value':address.card(old),'text':old},
+               {'action':'web_tap','by':'xpath','value':address.card(old)+"//button[normalize-space(.)='修改地址']"}]
+        steps.append({"action":"assert","value":"修改地址"})
+        plan=address_selectors.map_plan({**self.plan,'steps':steps},address_selectors.for_device)
+        saved=self.store.update_case(self.suite['id'],self.suite['revision'],'Sheet:2',
+                                     {'plan':plan,'test_data':'登录门店：其他店\n测试门店：'+new})
+        def preview():
+            return case_runner.preview(self.store.book(saved['id']),{})['cases'][0]
+        row=preview()
+        self.assertTrue(row['ready'],row['reason'])
+        bound=row['plan']['steps']
+        self.assertEqual(bound[2]['text'],new)
+        self.assertEqual(bound[3]['text'],new)
+        for step in bound[3:5]:
+            self.assertIn(address.xpath_literal(new),step['value'])
+            self.assertNotIn(old,step['value'])
+        self.assertEqual(self.store.get(saved['id'])['cases'][0]['plan'],plan)
+        self.store.update_case(saved['id'],saved['revision'],'Sheet:2',{'test_data':'测试门店： '})
+        self.assertEqual(preview()['plan']['steps'][2]['text'],old)
+
+    def test_store_override_ambiguity_and_other_inputs(self):
+        import address_case_execution as address
+        search={'action':'web_input','by':'css','value':'[data-testid="store-address-search"]','text':'A'}
+        other={**search,'value':'.lp-search input'}
+        plan={**self.plan,'steps':[search,other]}
+        self.assertEqual(address.bind_test_store(plan,'测试门店:B')['steps'][1],other)
+        with self.assertRaises(ValueError):
+            address.bind_test_store(plan,'测试门店:B\n测试门店:C')
+        with self.assertRaises(ValueError):
+            address.bind_test_store({**plan,'steps':[search,{**search,'text':'D'}]},'测试门店:B')
+
     def test_persists_and_runs_without_original_excel(self):
         store=parsed_cases.Store(self.store.directory);book=store.book(self.suite['id'],self.suite['revision'])
         self.assertEqual(case_runner.preview(book,{})['ready'],1)

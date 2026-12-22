@@ -131,6 +131,7 @@ class Explorer:
     def __init__(self, call, sid, platform, log, capture, stopped=lambda:False, secrets=(), shell=None):
         self.call=call;self.sid=sid;self.platform=platform;self.log=log;self.capture=capture;self.stopped=stopped;self.secrets=secrets;self.shell=shell
         self.base='/session/'+sid
+        self.wait_for_read=lambda seconds:time.sleep(seconds)
 
     def native_context(self):
         active=getattr(self,'_active_webview_context',None)
@@ -173,12 +174,12 @@ class Explorer:
                     self.log('控件树连续读取失败，重新打开被测 App 后恢复自动化。')
                     self.call('POST',self.base+'/appium/device/terminate_app',{'appId':package})
                     self.call('POST',self.base+'/appium/device/activate_app',{'appId':package})
-                    time.sleep(2)
+                    self.wait_for_read(2)
                     source=self.call('GET',self.base+'/source')
                     if hasattr(self,'recovery_events'):self.recovery_events.append({'type':'accessibility_recovered','message':'控件树连续读取失败，重新打开 App 后恢复。'})
                     return source
                 self.log(f'页面控件树读取超时或暂不可用，正在重试（{attempt+1}/2）。')
-                time.sleep(.7)
+                self.wait_for_read(.7)
 
     def wait_root_snapshot(self,route,package,timeout=20,allow_transition=False):
         """Route callbacks can precede the native tree after a cold relaunch."""
@@ -217,6 +218,8 @@ class Explorer:
     @runtime_metrics.timed('settled_source')
     def settled_source(self, timeout=15):
         """Wait through transient loading states before recording or navigating."""
+        if runtime_metrics.settled_source_reason.get()=='login_recovery':
+            timeout=min(timeout,3)
         reads=0
         reason='error'
 
@@ -245,12 +248,18 @@ class Explorer:
                 if not loading and interactive and (same_verified_tree or stable>=(1 if fast else 2)):
                     reason="verified_snapshot" if same_verified_tree else "stable"
                     return self._note_route(source)
+                if (runtime_metrics.settled_source_reason.get()=='case_start_recovery' and
+                        stable>=4 and not interactive and not loading and not startup_screen(nodes)):
+                    reason='unchanged_unready'
+                    return self._note_route(source)
                 if time.monotonic()>=deadline:
                     reason="timeout"
                     if loading or not interactive:self.log('页面等待超过 %.0f 秒仍未稳定，可能卡住或加载异常。'%timeout)
                     return self._note_route(source)
                 previous=current
-                time.sleep(.5);source=read()
+                self.wait_for_read(.5)
+                if self.stopped():break
+                source=read()
             reason="stopped"
             return self._note_route(source)
         finally:
@@ -290,7 +299,23 @@ class Explorer:
                     if self.stopped():raise
                     # A failed injection is never reported as a successful tap.
                     self.log('坐标点击未生效，改用控件定位点击。')
-        eid=self.find({'by':'xpath','value':node['path']})
+        target=redact(node.get('id') or ('' if node.get('editable') else node.get('label','')) or node['path'],self.secrets)[:100]
+        try:
+            eid=self.find({'by':'xpath','value':node['path']})
+        except RuntimeError as error:
+            if self.stopped() or 'no such element' not in str(error).lower():raise
+            nodes=parse_ui(self.source())
+            ids=', '.join(dict.fromkeys(n['id'] for n in nodes if n['id'] and n['package']==node['package']))[:300]
+            self.log('原生点击定位失效，刷新后重找：'+target+'；当前页面控件 ID：'+redact(ids,self.secrets))
+            matches=[n for n in nodes if n['package']==node['package'] and
+                     (n['id']==node['id'] if node.get('id') else
+                      bool(node.get('label')) and not node.get('editable') and n['label']==node['label'])]
+            if len(matches)!=1:raise RuntimeError('刷新后未唯一定位点击控件：'+target) from error
+            try:
+                eid=self.find({'by':'xpath','value':matches[0]['path']})
+            except RuntimeError as retry_error:
+                if 'no such element' not in str(retry_error).lower():raise
+                raise RuntimeError('刷新后点击控件仍不可定位：'+target) from retry_error
         self.call('POST',self.base+'/element/'+eid+'/click',{})
     def _privacy_diagnostic(self, stage):
         """Temporary, credential-free evidence for the specific privacy overlay."""
@@ -487,17 +512,31 @@ class Explorer:
                 submit=next((n for n in nodes if n['clickable'] and re.fullmatch(r'登录|登 录|登入|登錄|login|log in|sign in',n['label'].strip(),re.I)),None)
                 if submit or time.monotonic()>=submit_deadline:break
                 time.sleep(.5)
+            if preset and not submit:
+                disabled_nodes=parse_ui(self.source(),include_disabled=True)
+                if any(not node['enabled'] and re.fullmatch(
+                        r'登录|登 录|登入|登錄|login|log in|sign in',node['label'].strip(),re.I)
+                        for node in disabled_nodes):
+                    raise LoginBlocked('登录按钮不可用，未提交登录。')
+                raise LoginBlocked('未找到可点击的登录按钮，未提交登录。')
         button=locate('submit_selector',submit)
+        rejection=login_flow.login_rejection_reader(getattr(self,'route_reader',None)) if preset else None
+        next_check=0
         if submit and not config.get('submit_selector',{}).get('value'):
             self.log('点击登录按钮：'+submit['label']+' bounds='+submit['bounds'])
             self.tap(submit)
         else:
             self.call('POST',self.base+'/element/'+button+'/click',{})
+        self.log('已提交登录，等待登录后页面。')
         deadline=time.monotonic()+60
         last_diag=0
         picker_seen=False;store_selected=False
         while time.monotonic()<deadline:
             if self.stopped():raise LoginBlocked('登录验证已停止。')
+            if rejection and time.monotonic()>=next_check:
+                error_message=rejection()
+                if error_message:raise LoginBlocked('登录失败：'+error_message)
+                next_check=time.monotonic()+1
             if use_probe:
                 if probe.read():
                     self.log('已确认登录接口业务成功回调；不保存账号、密码或 Token。')
@@ -528,8 +567,12 @@ class Explorer:
                 nodes=parse_ui(self.source())
                 if preset and login_flow.close_release_notice(self,nodes):
                     time.sleep(.5);continue
-                if preset:login_flow.agree_dialog(self)
-                if preset and login_flow.login_store_picker(nodes):
+                if preset:
+                    message=login_flow.visible_login_error(nodes)
+                    if message:raise LoginBlocked('登录失败：'+message)
+                    login_flow.agree_dialog(self)
+                if login_flow.login_store_picker(nodes):
+                    if not picker_seen:self.log('已识别切换门店页，等待可选门店。')
                     picker_seen=True
                     ui_previous=None;ui_stable=0
                     if not store_selected:
@@ -560,7 +603,7 @@ class Explorer:
             raise LoginBlocked('60 秒内未收到登录接口成功结果，未继续探索；请检查账号、网络或二次验证。')
         if picker_seen and not store_selected:raise LoginBlocked('登录后停在门店选择页，未找到可进入的用例门店。')
         if store_selected:raise LoginBlocked('已点击登录门店，未能确认进入登录后页面。')
-        raise LoginBlocked('未在 60 秒内确认登录后唯一页面标识。可能需要验证码、二次验证或账号配置有误；未继续探索。')
+        raise LoginBlocked('提交登录后 60 秒内未识别到切换门店页，也未确认登录后页面标识。')
 
     BUILTIN_STEP_ALIASES={'我的':['我的','Mine','My'],'通用设置':['通用设置','Common setting','General settings','Settings'],'语言':['语言','Language','Langue','Idioma','Sprache','言語','언어','Ngôn ngữ','Lingua']}
     def _step_labels(self,step):
@@ -692,9 +735,12 @@ class Explorer:
                     # Slow H5/WebView targets may still be pushing the route
                     # when the native tree already looks stable. Give the
                     # transition a grace window before judging it ineffective.
-                    grace=time.monotonic()+8
-                    while time.monotonic()<grace and not self.stopped():
-                        time.sleep(1)
+                    grace=min(deadline,time.monotonic()+8)
+                    for _ in range(8):
+                        remaining=grace-time.monotonic()
+                        if remaining<=0 or self.stopped():break
+                        self.wait_for_read(min(1,remaining))
+                        if self.stopped() or time.monotonic()>=deadline:break
                         after_source=self.source();after=parse_ui(after_source)
                         if signature(after)!=sig:break
                     new=signature(after)

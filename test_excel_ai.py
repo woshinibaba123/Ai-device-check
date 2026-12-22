@@ -243,7 +243,7 @@ class PartialCandidateTests(unittest.TestCase):
         source='<hierarchy><node class="android.widget.Button" package="com.test" text="首页" clickable="true"/><node class="android.widget.Button" package="com.test" text="我的" clickable="true"/><node class="android.widget.TextView" package="com.test" text="通用设置"/></hierarchy>'
         with patch.object(e,'settled_source',return_value=source),patch.object(e,'tap',side_effect=lambda node:clicks.append(node['label'])):
             rows=case_runner.run(e,merged,options,lambda _:None,lambda *args:'/proof.png',lambda _:None,lambda:False,lambda _:None)
-        self.assertTrue(all(r['result']=='fail' and r['status']=='执行受阻' for r in rows));self.assertEqual(clicks.count('我的'),2)
+        self.assertTrue(all(r['result']=='blocked' and r['status']=='步骤不完整' for r in rows));self.assertEqual(clicks.count('我的'),2)
     def test_prefix_never_crosses_a_gap_or_types_redacted_placeholders(self):
         row={'business_steps':[{'automation_status':'candidate','automation_steps':[{'action':'tap','value':'我的'}]},{'automation_status':'unbound','automation_steps':[]},{'automation_status':'candidate','automation_steps':[{'action':'tap','value':'提交'}]}]}
         self.assertEqual(excel_ai.partial_candidate(row)['steps'],[{'action':'tap','value':'我的'}])

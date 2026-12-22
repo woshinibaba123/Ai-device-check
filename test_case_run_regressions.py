@@ -5,6 +5,77 @@ from xml.etree import ElementTree as ET
 import automation,case_runner,case_workbook,popup_handler
 
 class CaseRunRegressions(unittest.TestCase):
+    def test_legacy_staff_audit_case_opens_detail_before_checking_hidden_switch(self):
+        selector=case_runner.hybrid_webview.STORE_AUDIT_ENTRY
+        old_plan={'steps':[{'action':'tap','by':'id','value':'mine-staff-account-manage'},
+                           {'action':'web_assert','by':'css','value':selector}]}
+        case={'id':'Sheet1:57','sheet':'S','row':57,'title':'验证店员账号管理详情页的开关隐藏',
+              'group':'手机 App','priority':'P0','precondition':'已进入店员账号管理详情页','mobile':True,
+              'steps':'查看页面是否展示审核开关','expected':'详情页不展示该开关',
+              'plan_text':json.dumps(old_plan),'ai_incomplete':'还未绑定详情页'}
+        row=case_runner.preview({'cases':[case]}, {})['cases'][0]
+        self.assertEqual(row['partial_reason'],'')
+        self.assertEqual(row['plan']['steps'][1:],[
+            {'action':'web_tap','by':'css','value':selector},
+            {'action':'assert','value':'设备管理'},
+            {'action':'assert_absent','value':'审核店员登录'},
+        ])
+
+    def test_missing_home_entry_is_checked_once_for_cases_in_same_session(self):
+        from unittest.mock import Mock
+        home=('<hierarchy><node package="com.example" text="首页" clickable="true" '
+              'resource-id="home-tab"/></hierarchy>')
+        explorer=automation.Explorer(lambda *a:None,'s','Android',lambda _:None,lambda *a:None)
+        explorer.app_package='com.example'
+        explorer.settled_source=Mock(return_value=home)
+        explorer.tap=Mock()
+        plan={'steps':[{'action':'tap','by':'id','value':'home-advertising'},
+                       {'action':'assert','value':'广告宣传'}]}
+        cases=[{'id':f'c{i}','sheet':'S','row':i,'title':'广告入口','group':'手机 App','priority':'P0',
+                'precondition':'','mobile':True,'steps':'打开广告','expected':'显示广告宣传','plan_text':json.dumps(plan)}
+               for i in (1,2)]
+        logs=[]
+        rows=case_runner.run(explorer,{'cases':cases},{'evidence_policy':'assertions'},logs.append,
+                             lambda *a:None,lambda _:None,lambda:False,lambda _:None)
+        self.assertEqual([row['result'] for row in rows],['blocked','blocked'])
+        self.assertIn('同一账号和会话已检查此入口',rows[1]['reason'])
+        self.assertEqual(sum('原生控件刷新后仍未找到' in log for log in logs),1)
+        self.assertEqual(explorer.tap.call_count,1)
+
+    def test_missing_store_entry_assertion_retries_only_unconfirmed_account(self):
+        from unittest.mock import Mock
+
+        for initially_confirmed in (False, True):
+            with self.subTest(initially_confirmed=initially_confirmed):
+                explorer=automation.Explorer(lambda *a:'com.example' if a[1].endswith('current_package') else {},'s','Android',lambda _:None,lambda *a:None)
+                explorer.app_package='com.example'
+                explorer.settled_source=Mock(return_value='<hierarchy><node package="com.example" text="首页" clickable="true" resource-id="home-tab"/></hierarchy>')
+                explorer.tap=Mock()
+                prepare=Mock()
+                prepare.account_confirmed.side_effect=lambda account: initially_confirmed or prepare.called
+                explorer.prepare_test_case=prepare
+                plan={'steps':[{'action':'assert','by':'id','value':'store-address-manage'}]}
+                case={'id':'c','sheet':'S','row':1,'title':'门店管理入口','group':'手机 App',
+                      'module':'门店管理','priority':'P0','precondition':'','mobile':True,
+                      'steps':'查看门店管理入口','expected':'显示入口','plan_text':json.dumps(plan)}
+                rows=case_runner.run(explorer,{'cases':[case]},
+                                     {'evidence_policy':'assertions','module_accounts':{'门店管理':'bound'}},
+                                     lambda _:None,lambda *a:None,lambda _:None,lambda:False,lambda _:None)
+                self.assertEqual(prepare.call_count,0 if initially_confirmed else 1,rows)
+                self.assertEqual(rows[0]['status'],'断言失败',rows)
+                self.assertIn('已确认使用绑定账号',rows[0]['reason'])
+
+    def test_stale_native_locator_refreshes_before_sending_one_click(self):
+        from unittest.mock import Mock
+        driver=Mock(return_value={'ELEMENT':'fresh'})
+        explorer=automation.Explorer(driver,'s','Android',lambda _:None,lambda *a:None)
+        explorer.find=Mock(side_effect=[RuntimeError('no such element'),'fresh'])
+        explorer.source=Mock(return_value='<hierarchy><node package="com.example" resource-id="my-button" text="我的"/></hierarchy>')
+        explorer.tap({'package':'com.example','id':'my-button','label':'我的','path':'/stale'})
+        self.assertEqual(explorer.find.call_count,2)
+        self.assertNotEqual(explorer.find.call_args.args[0]['value'],'/stale')
+        driver.assert_called_once_with('POST',explorer.base+'/element/fresh/click',{})
+
     def test_registration_confirm_waits_for_transition_without_repeating_click(self):
         from unittest.mock import Mock
         web=Mock()
@@ -77,6 +148,31 @@ class CaseRunRegressions(unittest.TestCase):
         self.assertEqual(taps,['修改地址'])
         self.assertEqual([s['prompt_present'] for s in results[0]['steps'] if 'prompt_present' in s],[False,True])
 
+    def test_granted_location_request_requires_fresh_evidence(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        page='<hierarchy><node package="com.example" text="修改地址" clickable="true"/></hierarchy>'
+        plan={'requires':[{'action':'assert','value':'修改地址'}],
+              'steps':[{'action':'tap','value':'修改地址'},
+                       {'action':'assert_location_prompt','enabled':True}]}
+        case={'id':'c','sheet':'S','row':1,'title':'定位','group':'手机 App','priority':'P0',
+              'precondition':'','mobile':True,'steps':'修改地址','expected':'弹出定位申请','plan_text':json.dumps(plan)}
+        for sequence,expected in ((2,'pass'),(1,'blocked')):
+            with self.subTest(sequence=sequence):
+                explorer=automation.Explorer(lambda *a:None,'s','Android',lambda _:None,lambda *a:None)
+                explorer.app_package='com.example'
+                explorer.route_reader=SimpleNamespace(read=lambda:'',
+                    location_permission_request=Mock(side_effect=[('session',1,'granted'),('session',sequence,'granted')]))
+                explorer.settled_source=Mock(return_value=page)
+                explorer.tap=Mock()
+                rows=case_runner.run(explorer,{'cases':[case]},
+                    {'evidence_policy':'assertions','start_from_current':True},
+                    lambda _:None,lambda *a:None,lambda _:None,lambda:False,lambda _:None)
+                self.assertEqual(rows[0]['result'],expected,rows)
+                if expected=='pass':
+                    self.assertEqual(rows[0]['steps'][-1]['permission_result'],'granted')
+
     def test_system_location_permission_precedes_app_ownership(self):
         permission='<hierarchy><node class="android.widget.Button" package="com.android.permissioncontroller" resource-id="com.android.permissioncontroller:id/permission_allow_foreground_only_button" text="使用应用时允许" clickable="true"/></hierarchy>'
         home='<hierarchy><node class="android.widget.Button" package="com.example" text="首页" clickable="true"/><node class="android.widget.Button" package="com.example" text="Ready" clickable="true"/></hierarchy>'
@@ -146,6 +242,23 @@ class CaseRunRegressions(unittest.TestCase):
         e.back.assert_not_called()
         self.assertEqual([c.args[0]['label'] for c in e.tap.call_args_list],['我的'])
 
+    def test_blank_case_start_reopens_before_executing_steps(self):
+        from unittest.mock import Mock
+        blank='<hierarchy><node package="com.example" class="android.view.View"/></hierarchy>'
+        home='<hierarchy><node package="com.example" text="首页" clickable="true"/></hierarchy>'
+        e=automation.Explorer(lambda *a:None,'s','Android',lambda _:None,lambda *a:None)
+        e.app_package='com.example';e.call=Mock();e.tap=Mock();e.back=Mock()
+        e.settled_source=Mock(side_effect=[blank,blank,home,home,home])
+        case={'id':'c','sheet':'S','row':1,'title':'入口','group':'手机 App','priority':'P0','precondition':'',
+              'mobile':True,'steps':'查看首页','expected':'显示首页',
+              'plan_text':json.dumps({'steps':[{'action':'assert','value':'首页'}]})}
+        rows=case_runner.run(e,{'cases':[case]},{'evidence_policy':'assertions'},lambda _:None,
+                             lambda *a:None,lambda _:None,lambda:False,lambda _:None)
+        self.assertEqual(rows[0]['result'],'pass')
+        self.assertEqual([c.args[1].rsplit('/',1)[-1] for c in e.call.call_args_list],
+                         ['terminate_app','activate_app'])
+        e.back.assert_not_called()
+
     def test_native_login_store_picker_uses_case_store_once(self):
         from unittest.mock import Mock
         picker=('<hierarchy><node package="com.example" content-desc="切换门店"/>'
@@ -156,6 +269,8 @@ class CaseRunRegressions(unittest.TestCase):
         e=automation.Explorer(lambda *a:None,'s','Android',lambda _:None,lambda *a:None)
         e.app_package='com.example';e.tap=Mock();e.back=Mock()
         e.settled_source=Mock(side_effect=[picker,picker,home,home,home,home,home])
+        e.route_reader=Mock()
+        e.route_reader.read.side_effect=lambda: '/login' if e.settled_source.call_count<=2 else '/main'
         plan={'steps':[{'action':'tap','value':'我的'},{'action':'assert','value':'我的'}]}
         case={'id':'c','sheet':'S','row':1,'title':'入口','group':'手机 App','priority':'P0','precondition':'',
               'mobile':True,'steps':'点击我的','expected':'显示我的','test_data':'测试门店：492KM',

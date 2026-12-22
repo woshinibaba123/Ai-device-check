@@ -21,7 +21,8 @@ const addressFrom=request=>{if(!addressWrite)return null;try{
 const record=(status,body,savedAddress)=>{try{
  if(typeof body==='string'){if(body.length>1000000)return;body=JSON.parse(body)}
  const values={};for(const field of fields){let v=body;for(const part of field.split('.'))v=v&&typeof v==='object'&&Object.prototype.hasOwnProperty.call(v,part)?v[part]:undefined;values[field]=primitive(v)?v:'[missing or redacted]'}
- state.events.push({status,code:body&&Number.isInteger(body.code)?body.code:null,fields:values,savedAddress});
+ state.events.push({status,code:body&&Number.isInteger(body.code)?body.code:null,fields:values,
+   ...(savedAddress===null?{}:{savedAddress})});
  if(state.events.length>10)state.events.shift();
 }catch{state.events.push({status,code:null,fields:{}})}};
 const requestMeta=new WeakMap();
@@ -57,6 +58,12 @@ e.click();return true;
 def perform(web,step,element_id,*,on_click=None):
     # Repeat validation at the mutation boundary even when called outside case_runner.
     import case_runner
+    api=step.get('api')
+    if (isinstance(api,dict) and api.get('method')=='POST' and
+            api.get('path')=='/external/base/store/v1/update' and
+            step.get('by')=='css' and step.get('value')=='[data-testid="store-address-save-storefront-photo"]'):
+        # Older storefront plans stored the service path without the gateway prefix.
+        step={**step,'api':{**api,'path':'/api/external/base/store/v1/update'}}
     case_runner.validate_plan({'steps':[step]})
     api=step['api'];fields=http_probe.safe_fields(list(api.get('equals',{})))
     key='__devicecheck_save_'+uuid.uuid4().hex

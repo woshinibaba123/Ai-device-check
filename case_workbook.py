@@ -146,7 +146,7 @@ def annotate(book,results,destination):
                 if nr in actual:
                     result=actual[nr]
                     status=result.get('status','未执行')
-                    visible='pass' if result.get('result')=='pass' else 'blocked' if result.get('result')=='skip' or status in ('待转换','执行受阻','前置条件不满足','前序阶段未通过','已跳过') else '未执行' if status in ('未执行','已停止') else 'fail'
+                    visible='pass' if result.get('result')=='pass' else 'blocked' if result.get('result') in ('blocked','skip') or status in ('待转换','执行受阻','前置条件不满足','前序阶段未通过','已跳过') else '未执行' if status in ('未执行','已停止') else 'fail'
                     for field,value in (('result_column',visible),('evidence_column',result.get('reason','')+'\n'+'; '.join(result.get('screenshots',[])))):
                         if not sheet.get(field):continue
                         addr=column(sheet[field])+str(nr)
@@ -194,22 +194,33 @@ def annotate(book,results,destination):
         for item in source.infolist():output.writestr(item,changes.get(item.filename,source.read(item.filename)))
 
 
+def result_label(result):
+    status=result.get('status')
+    if status in ('未执行','已停止','断言失败','数据不足','步骤不完整'):return status
+    if status in ('执行受阻','前置条件不满足','前序阶段未通过'):
+        return '部分执行' if result.get('steps') else '执行受阻'
+    if status in ('待转换','已跳过'):return '跳过'
+    return {'pass':'通过','fail':'失败','skip':'跳过','review':'待复核',
+            'blocked':'执行受阻'}.get(result.get('result'),'未执行')
+
+
 def export_results(book, results, destination):
     """Original workbooks retain their layout; parsed/AI suites get a result workbook."""
     if zipfile.is_zipfile(io.BytesIO(book.get('content', b''))):
         return annotate(book, results, destination)
     by_id={r['id']:r for r in results}
     headers=['用例ID','标题','等级','前置条件','操作步骤','预期结果','测试数据','判定','执行状态','原因','已执行步骤','证据','步骤明细','待复核项']
-    labels={'pass':'通过','fail':'失败','skip':'跳过','review':'待复核','blocked':'执行受阻'}
-    counts=Counter(r.get('result') for r in results)
+    counts=Counter(map(result_label,results))
     with_review=sum(bool(r.get('review_items')) for r in results)
     pass_with_review=sum(r.get('result')=='pass' and bool(r.get('review_items')) for r in results)
-    rows=[['自动化测试结果'],['通过',counts['pass'],'失败',counts['fail'],'判定为待复核',counts['review'],'跳过',counts['skip'],'执行受阻',counts['blocked'],'含复核项',with_review,'通过但含复核项',pass_with_review],
+    categories=('通过','断言失败','失败','数据不足','步骤不完整','部分执行','执行受阻','未执行','已停止','跳过','待复核')
+    rows=[['自动化测试结果'],[value for label in categories for value in (label,counts[label])]+
+          ['含复核项',with_review,'通过但含复核项',pass_with_review],
           ['执行判定与待复核项分别记录'],headers]
     for c in book['cases']:
         r=by_id.get(c['id'],{})
         rows.append([c['id'],c['title'],c.get('priority',''),c.get('precondition',''),c.get('steps',c.get('description','')),
-                     c.get('expected',''),c.get('test_data',''),labels.get(r.get('result'),'未执行'),r.get('status','未执行'),
+                     c.get('expected',''),c.get('test_data',''),result_label(r),r.get('status','未执行'),
                      r.get('reason',c.get('ai_pending','尚未执行')),len(r.get('steps',[])),'; '.join(r.get('screenshots',[])),step_details(r),review_details(r)])
     def cell(value,addr,style):
         if type(value) in (int,float):return f'<c r="{addr}" s="{style}"><v>{value}</v></c>'

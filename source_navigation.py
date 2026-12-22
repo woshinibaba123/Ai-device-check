@@ -158,6 +158,16 @@ class RouteReader:
             return route
         except (OSError,ValueError):return ''
 
+    def location_permission_request(self):
+        """Read the app's latest location request evidence from its diagnostic snapshot."""
+        self.latest={}
+        self.read()
+        request=self.latest.get('location_permission_request')
+        if (isinstance(request,dict) and type(request.get('sequence')) is int
+                and self.latest.get('run')):
+            return self.latest['run'],request['sequence'],request.get('result')
+        return None
+
 
 def coverage(plan,ready,reader,skipped,termination):
     history=getattr(reader,'observed',set())

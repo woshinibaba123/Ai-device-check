@@ -133,13 +133,19 @@ class AppLogoutAccountSwitchTests(unittest.TestCase):
         explorer.login.side_effect=lambda cfg:{'status':'confirmed','account':cfg['account']}
         auth_case_setup.install_app_logout(explorer,login,lambda _:None,lambda *_:None,None,accounts)
         prepare=explorer.prepare_test_case
+        self.assertFalse(prepare.account_confirmed('alpha'))
         prepare('home','alpha')
+        self.assertTrue(prepare.account_confirmed('alpha'))
+        self.assertFalse(prepare.account_confirmed('beta'))
         prepare('home','alpha')          # 同账号：不再登录
         self.assertEqual(explorer.login.call_count,1)
         prepare('home','beta')           # 换账号：退出登录 + 重新登录
         self.assertEqual(explorer.login.call_count,2)
         self.assertEqual(explorer.login.call_args.args[0]['account'],'beta')
         self.assertEqual(auth_case_setup.open_login_by_logout.call_count,2)
+        self.assertTrue(prepare.account_confirmed('beta'))
+        prepare.invalidate()
+        self.assertFalse(prepare.account_confirmed('beta'))
 
     def test_existing_session_is_not_accepted_as_selected_account(self):
         explorer=self.explorer()

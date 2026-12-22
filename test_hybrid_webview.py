@@ -3,6 +3,58 @@ from unittest.mock import Mock,patch
 import automation, hybrid_webview, case_runner
 
 class HybridTests(unittest.TestCase):
+    def test_staff_audit_opens_one_store_through_the_list_selector(self):
+        import json,shutil,subprocess
+        e=self.explorer()
+        web=hybrid_webview.WebView(e)
+        web.js=Mock(return_value={'count':1,'selectorMatches':6,
+                                  'element':{automation.ELEMENT:'store-entry'}})
+        web.perform({'action':'web_tap','by':'css','value':hybrid_webview.STORE_AUDIT_ENTRY})
+        self.assertEqual(web.js.call_args.args[1][7:],[None,False,True])
+        e.call.assert_called_once_with('POST',e.base+'/element/store-entry/click',{})
+        node=shutil.which('node')
+        if not node:self.skipTest('Node required for DOM script test')
+        script,args=web.js.call_args.args
+        fixture="""
+const location={hash:'#/staffAccountManage/'};
+const selector=ARGS[1];
+const buttons=Array.from({length:6},(_,index)=>({
+  index,tagName:'BUTTON',disabled:index===0,
+  getClientRects:()=>[{}],getAttribute:()=>null,contains:()=>false,
+  closest:value=>value.includes('staff-account-store-row')?{dataset:{storeId:String(index+1)}}:null
+}));
+const document={getElementById:()=>null,querySelectorAll:value=>value===selector?buttons:[]};
+const getComputedStyle=()=>({visibility:'visible'});
+const find=new Function('document','location','getComputedStyle','args',
+  'return (function(){'+SCRIPT+'}).apply(null,args)');
+const selected=find(document,location,getComputedStyle,ARGS);
+location.hash='#/other/';
+const other=find(document,location,getComputedStyle,ARGS);
+process.stdout.write(JSON.stringify([selected.count,selected.element.index,other.count]));
+""".replace('ARGS',json.dumps(args)).replace('SCRIPT',json.dumps(script))
+        result=json.loads(subprocess.check_output([node,'-e',fixture],text=True))
+        self.assertEqual(result,[1,1,0])
+
+    def test_unsupported_storefront_entry_is_blocked_before_click(self):
+        e=self.explorer()
+        web=hybrid_webview.WebView(e)
+        web.js=Mock(return_value={'count':1,'storefront_unsupported':True})
+        with self.assertRaisesRegex(hybrid_webview.StorefrontUnsupported,'不支持上传'):
+            web.perform({'action':'web_tap','by':'css','value':'[data-testid="store-address-change-storefront-photo"]'})
+        e.call.assert_not_called()
+
+    def test_storefront_search_restores_list_position_before_typing(self):
+        e=self.explorer()
+        e.stopped=lambda:False
+        web=hybrid_webview.WebView(e)
+        web.js=Mock(side_effect=[True,{'count':1,'element':{automation.ELEMENT:'search'},
+                                      'editable':True,'value':''}])
+        selector='[data-testid="store-address-search"]'
+        web.perform({'action':'web_input','by':'css','value':selector,'text':'测试门店',
+                     'restore_storefront_search':True})
+        self.assertIn('scrollIntoView',web.js.call_args_list[0].args[0])
+        e.call.assert_called_once_with('POST',e.base+'/element/search/value',{'text':'测试门店'})
+
     def test_storefront_selection_can_pick_a_candidate_after_the_first(self):
         e=self.explorer()
         e.stopped=lambda:False

@@ -103,6 +103,16 @@ def partial_candidate(row):
     steps=[];state=bridge.infer_start_state(row)
     for business in row.get('business_steps',[]):
         operations=business.get('automation_steps',[])
+        # A partial configuration may prove its initial route only. Never
+        # replay the incomplete selection, advance, or bypass an identity check.
+        if (not steps and business.get('automation_status')=='partial' and operations
+                and business.get('automation_start_state')=='login_config'
+                and operations[0].get('action')=='assert_route'
+                and operations[0].get('value')=='/loginConfig'
+                and '账号核验' not in business.get('automation_reason','')):
+            state='login_config'
+            steps.append(copy.deepcopy(operations[0]))
+            break
         if business.get('automation_status')!='candidate' or not operations:break
         actual_state=business.get('automation_start_state','home')
         if actual_state!='home':
@@ -110,7 +120,6 @@ def partial_candidate(row):
             state=actual_state
         if any('[本机数据]' in str(s.get('text','')) or '[已隐藏]' in str(s.get('text','')) for s in operations):break
         steps.extend(copy.deepcopy(operations))
-        if business.get('automation_status')=='partial':break
     if not steps:return None
     return bridge.checked_plan({'requires':[],'steps':steps,'start_state':state,**({'execution_policy':excel_policy.POLICY} if any(s['action'] in ('record','web_observe') for s in steps) else {})},require_assertion=False)
 

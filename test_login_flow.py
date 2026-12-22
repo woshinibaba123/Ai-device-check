@@ -65,6 +65,14 @@ class LoginFlowTests(unittest.TestCase):
         self.assertTrue(d.checked)
         login_flow.agree_checkbox(d)
         self.assertEqual(d.clicked.count(''),1)
+    def test_login_agreement_tap_must_change_checked_state(self):
+        driver=Driver()
+        driver.state='password'
+        with patch.object(driver,'tap') as tap, patch('login_flow.time.sleep'):
+            with self.assertRaisesRegex(LoginBlocked,'未确认勾选状态'):
+                login_flow.agree_checkbox(driver)
+        tap.assert_called_once()
+
     def test_existing_password_screen_does_not_repeat_steps(self):
         d=Driver();d.state='password';login_flow.prepare(d);self.assertFalse(d.clicked)
 
@@ -245,14 +253,14 @@ class FreshAccountReadTests(unittest.TestCase):
 class PostLoginReadinessTests(unittest.TestCase):
     def test_ui_login_enters_store_before_confirming_home(self):
         from test_automation import FakeDriver
-        for preferred,selected in (('', '第一门店'),('第二门店','第二门店')):
+        for preferred,selected in (('', '第一门店'),('第二门店','第二门店'),('未显示的门店','第一门店')):
             with self.subTest(preferred=preferred):
                 d=FakeDriver(login=True)
                 source=d.source
                 notice=('<node content-desc="发版公告&#10;通知" clickable="true">'
                         '<node class="android.widget.Button" content-desc="Close" clickable="true"/></node>')
-                picker=('<hierarchy><node text="切换门店"/>'
-                        '<node text="请选择您要登录的门店:"/>'
+                picker=('<hierarchy><node text="切換門店"/>'
+                        '<node text="請選擇您要登錄的門店:"/>'
                         '<node text="取消" clickable="true"/>'
                         '<node text="第一门店" bounds="[25,300][500,389]"/>'
                         '<node text="第二门店" bounds="[25,389][500,477]"/></hierarchy>')

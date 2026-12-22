@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch,Mock
 import case_runner as runner,codebuddy_bridge as bridge,auth_case_setup
 from test_automation import FakeDriver
-from automation import Explorer
+from automation import Explorer, LoginBlocked
 
 class AuthCasesTests(unittest.TestCase):
     def test_generation_prompt_has_one_auth_policy(self):
@@ -180,6 +180,17 @@ class AuthCasesTests(unittest.TestCase):
         self.assertEqual(clicked,['mine-tab','mine-general-settings','账号','退出账号','确认'])
         self.assertFalse(any('clear' in call.args[0] for call in command.call_args_list))
 
+    def test_dismiss_data_center_picker_before_config_without_selecting(self):
+        picker='<hierarchy><node resource-id="login-data-center-option-2"/></hierarchy>'
+        config='<hierarchy><node resource-id="login-config-confirm"/></hierarchy>'
+        login=('<hierarchy><node class="android.widget.EditText" resource-id="login-account"/>'
+               '<node resource-id="login-switch-mode"/></hierarchy>')
+        explorer=SimpleNamespace(app_package='com.example',stopped=lambda:False,tap=Mock(),back=Mock(),
+                                 settled_source=Mock(side_effect=[picker,picker,config,login]))
+        auth_case_setup.open_login_by_logout(explorer,lambda _:None)
+        self.assertEqual(explorer.back.call_count,2)
+        explorer.tap.assert_not_called()
+
     def test_installed_login_page_is_reused_without_touching_session(self):
         explorer=SimpleNamespace(app_package='com.example',stopped=lambda:False,tap=Mock(),call=Mock())
         explorer.settled_source=Mock(return_value=(
@@ -187,6 +198,50 @@ class AuthCasesTests(unittest.TestCase):
             '<node package="com.example" resource-id="login-switch-mode"/></hierarchy>'))
         auth_case_setup.open_login_by_logout(explorer,lambda _:None)
         explorer.tap.assert_not_called()
+        explorer.call.assert_not_called()
+
+    def test_unrecognized_login_start_reports_page_without_reopening_app(self):
+        explorer=SimpleNamespace(app_package='com.example',stopped=lambda:False,
+                                 tap=Mock(),back=Mock(),call=Mock())
+        explorer.settled_source=Mock(return_value=(
+            '<hierarchy><node package="com.example" resource-id="unknown-page"/></hierarchy>'))
+        with self.assertRaisesRegex(LoginBlocked,'当前页面控件：unknown-page'):
+            auth_case_setup.open_login_by_logout(explorer,lambda _:None)
+        explorer.call.assert_not_called()
+        explorer.back.assert_not_called()
+
+    def test_report_webview_returns_before_logout(self):
+        explorer=SimpleNamespace(app_package='com.example',stopped=lambda:False,
+                                 tap=Mock(),back=Mock(),call=Mock())
+        explorer.settled_source=Mock(side_effect=[
+            '<hierarchy><node package="com.example" class="android.webkit.WebView" resource-id="report"/></hierarchy>',
+            '<hierarchy><node package="com.example" resource-id="mine-tab"/></hierarchy>',
+            '<hierarchy><node package="com.example" resource-id="account-logout"/></hierarchy>',
+            '<hierarchy><node package="com.example" class="android.widget.EditText" resource-id="login-account"/>'
+            '<node package="com.example" resource-id="login-switch-mode"/></hierarchy>',
+        ])
+        auth_case_setup.open_login_by_logout(explorer,lambda _:None)
+        explorer.back.assert_called_once()
+        self.assertEqual([call.args[0]['id'] for call in explorer.tap.call_args_list],
+                         ['mine-tab','account-logout'])
+        explorer.call.assert_not_called()
+
+    def test_login_recovery_rechecks_only_when_page_changes(self):
+        explorer=SimpleNamespace(app_package='com.example',stopped=lambda:False,
+                                 secrets=[],tap=Mock(),back=Mock(),call=Mock())
+        explorer.settled_source=Mock(return_value=(
+            '<hierarchy><node package="com.example" resource-id="unknown-page"/></hierarchy>'))
+        auth_case_setup.install_app_logout(explorer,{},lambda _:None,lambda _:None)
+        with self.assertRaises(auth_case_setup.LoginPageRecoveryBlocked):
+            explorer.prepare_test_case('login')
+        reads=explorer.settled_source.call_count
+        with self.assertRaises(auth_case_setup.ModuleLoginAlreadyBlocked):
+            explorer.prepare_test_case('login')
+        self.assertEqual(explorer.settled_source.call_count,reads+1)
+        explorer.settled_source.return_value=(
+            '<hierarchy><node package="com.example" class="android.widget.EditText" resource-id="login-account"/>'
+            '<node package="com.example" resource-id="login-switch-mode"/></hierarchy>')
+        explorer.prepare_test_case('login')
         explorer.call.assert_not_called()
 
     def test_installed_login_setup_backs_out_of_known_auth_subpage(self):

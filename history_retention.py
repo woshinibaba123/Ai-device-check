@@ -1,5 +1,6 @@
 """Three-day retention for reports and disposable diagnostic files."""
 import json
+import os
 import shutil
 import time
 from datetime import datetime
@@ -44,9 +45,16 @@ def _prune(root,jobs=None,now=None,deep=True):
     return result
 
 def prune(root,jobs=None,now=None,deep=True):
-    import fcntl
     lock=Path(root)/'.runtime/retention.lock';lock.parent.mkdir(parents=True,exist_ok=True)
-    with lock.open('a') as handle:
+    with lock.open('a+b') as handle:
+        if os.name == 'nt':
+            import msvcrt
+            handle.seek(0)
+            try:msvcrt.locking(handle.fileno(),msvcrt.LK_NBLCK,1)
+            except OSError:return {'skipped':'cleanup_already_running'}
+            try:return _prune(root,jobs,now,deep)
+            finally:msvcrt.locking(handle.fileno(),msvcrt.LK_UNLCK,1)
+        import fcntl
         try:fcntl.flock(handle,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:return {'skipped':'cleanup_already_running'}
         try:return _prune(root,jobs,now,deep)

@@ -14,6 +14,18 @@ class WebSaveTests(unittest.TestCase):
         self.assertTrue(result['clicked_once']);self.assertEqual(result['api']['code'],0)
         web.e.call.assert_called_once_with('POST','/session/test/element/button/click',{})
         self.assertIn('restore',web.js.call_args.args[0])
+    def test_legacy_storefront_binding_observes_gateway_path_and_clicks_once(self):
+        step={'action':'web_save','by':'css','value':'[data-testid="store-address-save-storefront-photo"]',
+              'api':{'method':'POST','path':'/external/base/store/v1/update','codes':[610000]}}
+        for path in ('/external/base/store/v1/update','/api/external/base/store/v1/update'):
+            with self.subTest(path=path):
+                step['api']['path']=path
+                web=self.web([{'status':200,'code':610000,'fields':{}}])
+                result=web_save.perform(web,step,'button')
+                self.assertEqual(web.js.call_args_list[0].args[1][2],'/api/external/base/store/v1/update')
+                self.assertEqual(result['api']['path'],'/api/external/base/store/v1/update')
+                self.assertEqual(step['api']['path'],path)
+                web.e.call.assert_called_once_with('POST','/session/test/element/button/click',{})
     def test_trigger_callback_precedes_wait_for_save_result(self):
         web=self.web([])
         on_click=Mock()

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+from case_progress import CaseProgress
 import host_runtime
 import uia_health
 import socket
@@ -301,6 +302,8 @@ def run_job(jid, cfg):
     CONTEXT.control = control
     folder = ROOT / 'reports' / jid
     folder.mkdir(parents=True)
+    checkpoints = CaseProgress(folder, job, LOCK)
+    watchdog_done = threading.Event()
     if cfg.get('test_mode')=='cases':
         import hashlib
         job['case_source']={'path':cfg['case_book']['path'],'sha256':hashlib.sha256(cfg['case_book']['content']).hexdigest(),'sheet':cfg.get('cases',{}).get('sheet',''),'priority':cfg.get('cases',{}).get('priority','')}
@@ -700,6 +703,7 @@ def run_job(jid, cfg):
         explorer = automation.Explorer(tracked_call,sid,platform,log,capture_state,lambda:job.get('stop_requested',False),secrets,
             shell=(lambda args,d=device: command([android_tools()[0],'-s',d,'shell']+args)) if platform=='Android' else None)
         explorer.capture_login_page=lambda name:job['screenshots'][-1] if shot(name,login_evidence=True) else None
+        explorer.wait_for_read=control.sleep
         explorer.progress_tick=lambda:last_progress.__setitem__(0,time.monotonic())
         explorer.h5_visual_config={'midscene_model':cfg.get('midscene_model') or 'glm-5.3-flashx','region':cfg.get('region','cn')}
 
@@ -709,7 +713,8 @@ def run_job(jid, cfg):
             # Appium 驱动在个别 WebView 上可能死锁，指令只能靠 socket 超时逐个失败。
             # 连续 7 分钟既无指令返回也无日志，就自动停止任务，避免无限卡住。
             while job.get('status')=='running' and not job.get('stop_requested'):
-                time.sleep(20)
+                if watchdog_done.wait(20) or job.get('status')!='running' or job.get('stop_requested'):
+                    return
                 if time.monotonic()-last_progress[0]>420:
                     job['stop_requested']=True
                     log('看门狗：连续 7 分钟无任何指令进展，自动停止任务以便复核。')
@@ -770,9 +775,7 @@ def run_job(jid, cfg):
             def suite_capture(name,source):
                 before=len(job['screenshots']);capture_state(name,source)
                 return job['screenshots'][-1] if len(job['screenshots'])>before else None
-            def suite_progress(results):
-                with LOCK:job['case_results']=json.loads(json.dumps(results))
-                (folder/'case-results.json').write_text(json.dumps(results,ensure_ascii=False,indent=2))
+            suite_progress = checkpoints
             results=language_workflow.run(explorer,cfg['case_book'],login_cfg,cfg['flow_index']['project'],log,suite_capture,suite_progress,control.sleep)
             job['login']=getattr(explorer,'login_result',{'status':'not_confirmed'})
             job['status']='stopped' if job.get('stop_requested') else 'failed' if any(r['result']=='fail' for r in results) else 'blocked' if any(r['result']=='blocked' for r in results) else 'review' if any(r['result']=='review' for r in results) else 'passed'
@@ -878,15 +881,21 @@ def run_job(jid, cfg):
                 before=len(job['screenshots'])
                 capture_state(name,source)
                 return job['screenshots'][-1] if len(job['screenshots'])>before else None
-            def case_progress(results):
-                with LOCK:job['case_results']=json.loads(json.dumps(results))
-                (folder/'case-results.json').write_text(json.dumps(results,ensure_ascii=False,indent=2))
+            job.setdefault('case_results',[])
+            def report_case_step(identifier,number,total):
+                with LOCK:
+                    job['active_case']={'id':identifier,'number':number,'total':total} if identifier else None
+            explorer.report_case_step=report_case_step
+            case_progress = checkpoints
             generation=cfg.get('ai_generation')
             if generation:
                 results=stream_case_run(explorer,generation,cfg,log,case_capture,case_progress,lambda:job.get('stop_requested',False),control.sleep)
+                job['generation_summary']=cfg['generation_summary']
+                job['case_source']['sha256']=hashlib.sha256(cfg['case_book']['content']).hexdigest()
                 case_progress(results)
                 log('边生成边执行结束：共记录 '+str(len(results))+' 条用例结果')
             else:
+                job['case_total']=len(case_runner.selected_cases(cfg['case_book'],cfg.get('cases',{})))
                 results=case_runner.run(explorer,cfg['case_book'],cfg.get('cases',{}),log,case_capture,case_progress,lambda:job.get('stop_requested',False),control.sleep)
             job['case_results']=results
             if auth_planned:job['login']=getattr(explorer,'login_result',job['login'])
@@ -974,6 +983,7 @@ def run_job(jid, cfg):
             try: shot(999)
             except Exception: pass
     finally:
+        watchdog_done.set()
         if 'metrics_token' in locals():runtime_metrics.recorder.reset(metrics_token)
         if 'recorder' in locals():recorder.emit('run_finished',status=job.get('status'),failure_category=job.get('failure_category'))
         if explorer is not None and isinstance(getattr(explorer,'login_diagnostics',None),dict):
@@ -991,12 +1001,14 @@ def run_job(jid, cfg):
                 job['http_events']='/reports/'+jid+'/http-events.json'
             except Exception as error:log('接口观察数据读取失败：'+str(error))
         if cfg.get('test_mode')=='cases':
-            results=job.get('case_results',[])
+            job.pop('active_case',None)
+            results=list(job.get('case_results',[]))
             seen={r['id'] for r in results}
             for case in case_runner.selected_cases(cfg['case_book'],cfg.get('cases',{})):
                 if case['id'] not in seen:results.append({'id':case['id'],'sheet':case['sheet'],'row':case['row'],'title':case['title'],'result':'fail','status':'已停止' if job.get('stop_requested') else '未执行','reason':'测试中断或登录/环境未就绪，未完成此用例','screenshots':[]})
             job['case_results']=results
-            (folder/'case-results.json').write_text(json.dumps(results,ensure_ascii=False,indent=2))
+            try:checkpoints.finish(results)
+            except (OSError,TypeError,ValueError) as error:log('用例快照保存失败，保留增量记录：'+str(error))
             try:
                 case_workbook.export_results(cfg['case_book'],results,folder/'case-results.xlsx')
                 job['case_workbook']='/reports/'+jid+'/case-results.xlsx'
@@ -1009,11 +1021,14 @@ def run_job(jid, cfg):
             except Exception as e: log('会话清理失败: ' + str(e))
         CONTEXT.context_timeout=None
         if owned_process and (owned_avd or job.get('stop_requested')):
-            owned_process.terminate()
-            try: owned_process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                owned_process.kill()
-                owned_process.wait(timeout=2)
+            try:
+                owned_process.terminate()
+                try:owned_process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    owned_process.kill()
+                    owned_process.wait(timeout=2)
+            except (OSError,subprocess.TimeoutExpired) as error:
+                log('模拟器进程清理失败：'+str(error))
         if owned_avd:
             try: matrix.cleanup(*owned_avd)
             except Exception as e: log('模拟器文件清理失败：'+str(e))
@@ -1053,13 +1068,26 @@ def finalize_batch(jids):
 def stream_case_run(explorer, generation, cfg, log, capture, progress, stopped, sleep):
     """边生成边执行：先跑已生成用例，生成任务每追加一批就继续执行，直到生成结束且全部执行完。"""
     seen=set();results=[]
+    summary=cfg['generation_summary']={'status':'stopped','generated':0,'recorded':0}
+    previous=[]
+    last_document=None
     while not stopped():
         snapshot=codebuddy_bridge.generation_snapshot(generation)
         document=snapshot['document']
         full=None;pending=[]
-        if document and document.get('cases'):
+        if document and document.get('cases') and document != last_document:
+            last_document=document
             full=codebuddy_bridge.book(document)
-            pending=[c for c in full['cases'] if c['id'] not in seen]
+            # AI IDs are positional. Never apply old evidence to a revised
+            # draft or repeat a potentially state-changing operation.
+            if full['cases'][:len(previous)] != previous:
+                summary['status']='revised'
+                log('生成任务修改了已读取的用例，已停止追加，保留原版本结果，请核对后重测。')
+                break
+            previous=full['cases']
+            summary['generated']=len(previous)
+            cfg['case_book']=full
+            pending=[c for c in previous if c['id'] not in seen]
         if pending:
             if seen:log('生成任务已追加 '+str(len(pending))+' 条用例，继续执行')
             round_book={**full,'cases':pending}
@@ -1067,8 +1095,17 @@ def stream_case_run(explorer, generation, cfg, log, capture, progress, stopped, 
                 progress(_results+rows)
             results.extend(case_runner.run(explorer,round_book,cfg.get('cases',{}),log,capture,round_progress,stopped,sleep))
             seen.update(r['id'] for r in results)
-            cfg['case_book']=full
+            summary['recorded']=len(seen)
+            if stopped():break
+            if any(c['id'] not in seen for c in pending):
+                summary['status']='incomplete'
+                log('部分用例没有返回结果，停止追加以避免重复操作。')
+                break
         if snapshot['status'] in ('done','failed'):
+            summary['status']=snapshot['status']
+            if snapshot['status']=='done' and not (document and document.get('cases')):
+                summary['status']='incomplete'
+                log('生成结束时未取得完整用例文档，保留已有结果。')
             if snapshot['status']=='failed':log('生成任务提前结束：'+str(snapshot.get('error',''))[:200]+'；已生成的用例仍按以上结果为准')
             break
         if not pending:sleep(3)
@@ -1151,6 +1188,28 @@ def _run_batch(entries):
         login = cfg.get('login',{})
         login.pop('account',None); login.pop('password',None)
 
+def job_summary(job):
+    if 'case_results' not in job:
+        return job
+    rows=job['case_results']
+    counts=dict(total=len(rows),passed=0,review=0,assertions=0,blocked=0,skipped=0,missing=0)
+    for row in rows:
+        status=row.get('status')
+        if status in ('数据不足','步骤不完整'):
+            key='data_missing' if status=='数据不足' else 'incomplete'
+            counts[key]=counts.get(key,0)+1
+            continue
+        if row.get('result')=='fail' and status not in ('断言失败','执行受阻','前置条件不满足','未执行','已停止'):
+            counts['other_failures']=counts.get('other_failures',0)+1
+        counts['passed']+=row.get('result')=='pass'
+        counts['review']+=bool(row.get('review_items'))
+        counts['assertions']+=status=='断言失败'
+        counts['blocked']+=status in ('执行受阻','前置条件不满足')
+        counts['skipped']+=row.get('result')=='skip' or status=='待转换'
+        counts['missing']+=status in ('未执行','已停止')
+    return {k:v for k,v in job.items() if k!='case_results'} | {'case_counts':counts}
+
+
 class Handler(BaseHTTPRequestHandler):
     def send_json(self, value, status=200):
         body = json.dumps(value, ensure_ascii=False).encode()
@@ -1232,13 +1291,25 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == '/api/catalog': return self.send_json({'profiles':matrix.catalog(), 'images':matrix.images()})
         if self.path == '/api/devices': return self.send_json(devices())
         if self.path == '/api/ios-signing': return self.send_json(ios_real_device.signing_options(command))
-        if self.path == '/api/jobs':
+        if self.path.startswith('/api/job-cases/'):
+            with LOCK:
+                job=JOBS.get(self.path.rsplit('/',1)[-1])
+                rows=list(job.get('case_results',[])) if job else None
+            if rows is None:return self.send_json({'error':'任务不存在'},404)
+            return self.send_json(rows)
+        if self.path in ('/api/jobs','/api/jobs?summary=1'):
             import history_retention
             with LOCK:
                 if time.monotonic()-getattr(history_retention,'last_check',-100000)>3600:
-                    history_retention.prune(ROOT,JOBS,deep=False)
+                    try:history_retention.prune(ROOT,JOBS,deep=False)
+                    except (OSError,ImportError) as error:
+                        print('历史清理失败，仍可查询任务：',error,file=sys.stderr)
                     history_retention.last_check=time.monotonic()
-            with LOCK: snapshot = json.loads(json.dumps(list(JOBS.values())))
+            with LOCK:
+                items=list(JOBS.values())
+                if self.path.endswith('?summary=1'):
+                    items=[job_summary(j) for j in items]
+                snapshot = json.loads(json.dumps(items))
             return self.send_json(snapshot)
         if self.path == '/api/adapters':return self.send_json(app_adapter.catalog())
         if self.path == '/api/ai/status': return self.send_json(codebuddy_bridge.status())
