@@ -411,18 +411,16 @@ const diagnosticNote=document.createElement('p');diagnosticNote.textContent='按
 
 <script>
 function inferredExecutionMode(){
- const source=$('source').value.trim(),app=$('app').value.trim(),bundle=$('bundle').value.trim();
+ const source=$('source').value.trim(),app=$('app').value.trim();
  if($('rebuildApp')?.checked)return 'source';
+ if($('mode').value==='local')return $('installPackageOnDevice')?.checked?'package':'installed';
  if(app)return 'package';
- if(bundle&&$('mode').value==='local')return 'installed';
  return source?'source':'installed';
 }
 function updateExecutionMode(){
  const mode=inferredExecutionMode();
- $('source').disabled=false;$('entrypoint').disabled=false;$('app').disabled=false;
- $('mode').querySelector('option[value="catalog"]').disabled=mode==='installed';
- if(mode==='installed'){$('mode').value='local';$('mode').onchange()}
- $('executionModeHelp').textContent=mode==='installed'?'将使用设备已安装的应用，保留现有数据。':mode==='package'?'将安装填写的应用包。':'将使用源码构建；真机已安装应用且未勾选重新编译时，直接启动。';
+ $('source').disabled=false;$('entrypoint').disabled=false;$('app').disabled=mode==='installed';
+ $('executionModeHelp').textContent=mode==='installed'?'请填写设备上已安装 App 的包名或 Bundle ID。源码和安装包路径不会用于本次测试。':mode==='package'?'将安装填写的应用包。':'将使用源码构建；真机已安装应用且未勾选重新编译时，直接启动。';
  const observer=$('loginVerification').value==='observer'||$('loginVerification').value==='auto'&&mode==='source'&&$('loginFlow').value==='keenon_china';
  updateSimpleContext();
  $('customLogin').hidden=observer;$('presetHelp').hidden=$('loginFlow').value!=='keenon_china';
@@ -430,7 +428,11 @@ function updateExecutionMode(){
 }
 const originalTestRequestConfig=testRequestConfig;
 const rebuildLabel=document.createElement('label');rebuildLabel.innerHTML='<input type="checkbox" id="rebuildApp"> 重新编译并安装（不勾选时优先使用缓存，设备已安装则直接启动）';$('executionModeHelp').after(rebuildLabel);
-testRequestConfig=function(){const cfg=originalTestRequestConfig(),mode=inferredExecutionMode();cfg.rebuild_app=$('rebuildApp').checked;cfg.execution_mode=mode;cfg.case_evidence_policy='assertions';cfg.adapter_id=$('adapterId').value;if(mode!=='source')cfg.source='';if(mode==='installed')cfg.app='';return cfg};
+const installPackageLabel=document.createElement('label');
+installPackageLabel.innerHTML='<input type="checkbox" id="installPackageOnDevice"> 真机测试时安装指定安装包';
+rebuildLabel.after(installPackageLabel);
+$('installPackageOnDevice').addEventListener('change',updateExecutionMode);
+testRequestConfig=function(){const cfg=originalTestRequestConfig(),mode=inferredExecutionMode();cfg.rebuild_app=$('rebuildApp').checked;cfg.execution_mode=mode;cfg.case_evidence_policy='assertions';cfg.adapter_id=$('adapterId').value;if(mode!=='source')cfg.source='';if(mode==='installed'){cfg.app='';if(!cfg.bundle.trim())throw Error('请填写设备上已安装 App 的包名或 Bundle ID。')}return cfg};
 async function validateExecutionPreview(body){const r=await fetch('/api/execution/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const data=await r.json();$('executionPreviewResult').hidden=false;$('executionPreviewResult').textContent=JSON.stringify(data,null,2);if(!r.ok)throw Error(data.error||'运行配置检查失败');return data}
 $('executionPreview').onclick=async()=>{try{await validateExecutionPreview({execution_mode:inferredExecutionMode(),source:$('source').value,app:$('app').value,bundle:$('bundle').value,adapter_id:$('adapterId').value,login:loginConfig()})}catch(e){$('executionPreviewResult').hidden=false;$('executionPreviewResult').textContent=e.message}};
 $('loginFlow').onchange=updateExecutionMode;

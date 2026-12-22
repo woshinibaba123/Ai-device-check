@@ -58,7 +58,7 @@ def desktop_restart(root,log):
     if not node or not entry.is_file():raise RuntimeError('尚未配置桌面自动化环境，请先运行桌面环境配置脚本（需要 Node.js、Android SDK；iOS 另需 Mac 和 Xcode）。')
     env=os.environ.copy();env['APPIUM_HOME']=str(root/'.appium')
     with (root/'appium-console.log').open('ab') as stream:
-        child=subprocess.Popen([node,str(entry),'--address','127.0.0.1','--port',str(port),'--log',str(root/'appium.log'),'--log-no-colors','--log-level','warn'],env=env,cwd=root,stdout=stream,stderr=stream,start_new_session=True)
+        child=subprocess.Popen([node,str(entry),'--address','127.0.0.1','--port',str(port),'--log',str(root/'appium.log'),'--log-no-colors','--log-level','warn'],env=env,cwd=root,stdout=stream,stderr=stream,start_new_session=True,**host_runtime.background_process_options())
     _owned_desktop=child
     opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
     for _ in range(60):

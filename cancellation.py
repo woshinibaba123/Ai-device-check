@@ -39,6 +39,9 @@ class Control:
             kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if input_text is not None:
             kwargs['stdin'] = subprocess.PIPE
+        options = host_runtime.background_process_options()
+        if options:
+            kwargs['creationflags'] = kwargs.get('creationflags', 0) | options['creationflags']
         process = subprocess.Popen(args, start_new_session=True, **kwargs)
         # A slow-starting child can outlive communicate's first short timeout.
         # Feed stdin once on a separate thread so large payloads are never dropped

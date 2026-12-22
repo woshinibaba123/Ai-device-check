@@ -21,7 +21,7 @@ def configure(root=None):
     for args in commands:
         driver=args[-1]
         if driver.startswith(('uiautomator2@','xcuitest@')) and (root/'.appium/node_modules'/('appium-'+driver.split('@')[0]+'-driver')).is_dir():continue
-        result=subprocess.run(args,cwd=root,stdout=sys.stdout,stderr=sys.stderr)
+        result=subprocess.run(args,cwd=root,stdout=sys.stdout,stderr=sys.stderr,**host_runtime.background_process_options())
         if result.returncode:raise RuntimeError('环境安装未完成，请检查安装日志和网络后重试。')
     print('Appium 环境已安装。Android SDK、Java、Flutter 和模拟器请按测试需求安装；iOS 仅支持 Mac + Xcode。')
 

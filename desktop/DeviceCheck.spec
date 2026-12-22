@@ -17,7 +17,9 @@ a=Analysis([str(base/'desktop_main.py')],pathex=[str(base)],datas=assets,
     hiddenimports=['webview','pdf_report','windows_credentials','desktop.setup_runtime'],
     excludes=['PyQt5','PyQt6','PySide2','PySide6','gi','webview.platforms.gtk','webview.platforms.qt'],noarchive=False)
 pyz=PYZ(a.pure)
-exe=EXE(pyz,a.scripts,[],exclude_binaries=True,name='DeviceCheck',debug=False,strip=False,upx=False,console=False)
+# Application text and JSON files use UTF-8, including on Windows with a legacy code page.
+python_options=[('X utf8',None,'OPTION')] if sys.platform=='win32' else []
+exe=EXE(pyz,a.scripts,python_options,exclude_binaries=True,name='DeviceCheck',debug=False,strip=False,upx=False,console=False)
 coll=COLLECT(exe,a.binaries,a.datas,strip=False,upx=False,name='DeviceCheck')
 if sys.platform=='darwin':
     app=BUNDLE(coll,name='巡测.app',bundle_identifier='com.devicecheck.desktop',

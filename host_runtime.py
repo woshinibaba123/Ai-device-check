@@ -27,6 +27,11 @@ def batch_name(name):
 def appium_port():return int(os.environ.get('DEVICECHECK_APPIUM_PORT','4723'))
 def appium_url():return 'http://127.0.0.1:'+str(appium_port())
 
+def background_process_options():
+    if sys.platform=='win32':
+        return {'creationflags':subprocess.CREATE_NO_WINDOW}
+    return {}
+
 
 def stop_process(process,force=False):
     if process.poll() is not None:return
@@ -34,7 +39,7 @@ def stop_process(process,force=False):
         # /T includes descendants started by npm, adb and build wrappers.
         args=['taskkill','/PID',str(process.pid),'/T']
         if force:args.append('/F')
-        subprocess.run(args,capture_output=True,timeout=10)
+        subprocess.run(args,capture_output=True,timeout=10,**background_process_options())
     else:
         try:os.killpg(process.pid,signal.SIGKILL if force else signal.SIGTERM)
         except ProcessLookupError:pass

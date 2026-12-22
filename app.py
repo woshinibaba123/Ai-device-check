@@ -348,7 +348,7 @@ def run_job(jid, cfg):
         page_key = (route, selected, automation.signature(nodes),index if cfg.get('test_mode')=='cases' else '')
         if page_key in captured_pages:return False
         if platform=='Android' and cfg.get('compact_ui_tree'):
-            data=capture_android_png(android_tools()[0],device,lambda args:control.call(lambda:subprocess.run(args,capture_output=True,timeout=15,check=True)))
+            data=capture_android_png(android_tools()[0],device,lambda args:control.call(lambda:subprocess.run(args,capture_output=True,timeout=15,check=True,**host_runtime.background_process_options())))
         else:data = base64.b64decode(request('GET', f'/session/{sid}/screenshot'))
         if login_evidence:
             from screenshot_privacy import mask
@@ -557,6 +557,8 @@ def run_job(jid, cfg):
         if app and not (Path(app).is_file() or (platform == 'iOS' and Path(app).is_dir() and Path(app).suffix == '.app')): raise ValueError('App 路径不存在。请提供本机绝对路径。')
         caps = {'platformName': platform, 'appium:automationName': 'UiAutomator2' if platform == 'Android' else 'XCUITest', 'appium:udid': device, 'appium:noReset': True, 'appium:newCommandTimeout': 1200}
         if platform == 'Android':
+            # Some devices deny ADB writes to hidden API policy settings.
+            caps['appium:ignoreHiddenApiPolicyError']=True
             try:driver=hybrid_webview.ensure_driver(ROOT,device,log)
             except Exception as error:
                 driver=None;log('H5 驱动未就绪，将限制为原生控件识别：'+automation.redact(error,secrets)[:300])
@@ -735,7 +737,7 @@ def run_job(jid, cfg):
                     if match:job['app_identity'][field]=match[1]
         if platform=='Android':
             def cleanup_shell(args,d=device):
-                value=subprocess.run([android_tools()[0],'-s',d,'shell']+args,capture_output=True,text=True,timeout=10)
+                value=subprocess.run([android_tools()[0],'-s',d,'shell']+args,capture_output=True,text=True,timeout=10,**host_runtime.background_process_options())
                 return {'ok':value.returncode==0,'output':value.stdout}
             explorer.cleanup_shell=cleanup_shell
         if cfg.get('flow_index'):

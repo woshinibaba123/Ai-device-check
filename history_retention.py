@@ -48,10 +48,14 @@ def prune(root,jobs=None,now=None,deep=True):
     lock=Path(root)/'.runtime/retention.lock';lock.parent.mkdir(parents=True,exist_ok=True)
     with lock.open('a+b') as handle:
         if os.name == 'nt':
+            import errno
             import msvcrt
             handle.seek(0)
-            try:msvcrt.locking(handle.fileno(),msvcrt.LK_NBLCK,1)
-            except OSError:return {'skipped':'cleanup_already_running'}
+            try:
+                msvcrt.locking(handle.fileno(),msvcrt.LK_NBLCK,1)
+            except OSError as error:
+                if error.errno != errno.EACCES:raise
+                return {'skipped':'cleanup_already_running'}
             try:return _prune(root,jobs,now,deep)
             finally:msvcrt.locking(handle.fileno(),msvcrt.LK_UNLCK,1)
         import fcntl

@@ -36,12 +36,12 @@ def driver_path(root,device=None):
         if not re.fullmatch(r'[A-Za-z0-9_.:-]{1,120}',device):return None
         adb=shutil.which('adb') or str(host_runtime.sdk_root()/'platform-tools'/host_runtime.executable('adb'))
         try:
-            actual=subprocess.run([adb,'-s',device,'shell','dumpsys','webviewupdate'],capture_output=True,text=True,timeout=15,check=True).stdout
+            actual=subprocess.run([adb,'-s',device,'shell','dumpsys','webviewupdate'],capture_output=True,text=True,timeout=15,check=True,**host_runtime.background_process_options()).stdout
             match=re.search(r'Current WebView package.*?,\s*(\d+)\.',actual)
             if not match:return None
             for candidate in candidates:
                 if not candidate.is_file():continue
-                version=subprocess.run([str(candidate),'--version'],capture_output=True,text=True,timeout=5,check=True).stdout
+                version=subprocess.run([str(candidate),'--version'],capture_output=True,text=True,timeout=5,check=True,**host_runtime.background_process_options()).stdout
                 installed=re.search(r'ChromeDriver (\d+)\.',version)
                 if installed and match[1]==installed[1]:return str(candidate)
             return None
@@ -58,7 +58,7 @@ def ensure_driver(root,device,log):
     import json,urllib.request,zipfile,io,platform
     if not re.fullmatch(r'[A-Za-z0-9_.:-]{1,120}',device):raise ValueError('设备编号无效')
     adb=shutil.which('adb') or str(host_runtime.sdk_root()/'platform-tools'/host_runtime.executable('adb'))
-    actual=subprocess.run([adb,'-s',device,'shell','dumpsys','webviewupdate'],capture_output=True,text=True,timeout=15,check=True).stdout
+    actual=subprocess.run([adb,'-s',device,'shell','dumpsys','webviewupdate'],capture_output=True,text=True,timeout=15,check=True,**host_runtime.background_process_options()).stdout
     match=re.search(r'Current WebView package.*?,\s*(\d+\.\d+\.\d+)\.',actual)
     if not match:raise RuntimeError('无法识别 WebView 版本，未下载驱动')
     build=match[1];target='win64' if os.name=='nt' else ('mac-arm64' if platform.machine()=='arm64' else 'mac-x64')
@@ -84,7 +84,7 @@ def ensure_driver(root,device,log):
     folder=Path(root)/'.runtime/chromedriver'/build;folder.mkdir(parents=True,exist_ok=True)
     temporary=folder/host_runtime.executable('chromedriver.download');temporary.write_bytes(binary);temporary.chmod(0o755)
     try:
-        binary_version=subprocess.run([str(temporary),'--version'],capture_output=True,text=True,timeout=10,check=True).stdout
+        binary_version=subprocess.run([str(temporary),'--version'],capture_output=True,text=True,timeout=10,check=True,**host_runtime.background_process_options()).stdout
         if not binary_version.startswith('ChromeDriver '+version+' '):raise RuntimeError('驱动版本验证失败')
         path=folder/host_runtime.executable('chromedriver');temporary.replace(path)
     finally:temporary.unlink(missing_ok=True)
