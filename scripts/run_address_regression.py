@@ -5,7 +5,9 @@ Example: python3 scripts/run_address_regression.py --session ID --store 国内�
 import argparse,json,sys,time
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-import app,automation,hybrid_webview
+import app
+from devicecheck.automation import automation
+from devicecheck.webview import hybrid_webview
 
 MAP_STATE="""const v=document.querySelector('.location-picker')?.__vue__;if(!v)return null;
 return {selected:v.selected,nearbyCenter:v.nearbyCenter,resultKind:v.resultKind,mapStatus:v.mapStatus,results:(v.results||[]).slice(0,2)};"""

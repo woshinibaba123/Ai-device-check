@@ -6,7 +6,7 @@ import argparse,json,os,shutil,subprocess,sys,time,urllib.request
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
-import case_workbook,case_runner
+from devicecheck.cases import case_workbook, case_runner
 
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--validation',required=True);parser.add_argument('--config',required=True);parser.add_argument('--output',required=True);parser.add_argument('--full')

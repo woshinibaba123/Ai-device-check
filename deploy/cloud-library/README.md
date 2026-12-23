@@ -17,7 +17,7 @@
 
 ## Docker 部署
 
-部署包已包含 Dockerfile 所需的 `cloud_server.py` 和 `cloud_protocol.py`。仓库源码中如需直接部署，先运行 `python3 scripts/package_cloud_library.py` 生成完整包。
+部署包已包含 Dockerfile 所需的 `cloud_server.py` 和 `devicecheck/cloud/cloud_protocol.py`。仓库源码中如需直接部署，先运行 `python3 scripts/package_cloud_library.py` 生成完整包。
 
 1. 解压部署包，进入解压后的目录。
 2. 复制 `.env.example` 为 `.env`。分别执行两次 `python3 -c "import secrets; print(secrets.token_urlsafe(32))"`，将不同结果填入只读、发布令牌。不要把 `.env` 放进代码库或分享包。
@@ -71,4 +71,4 @@ python3 cloud_server.py --host 127.0.0.1 --port 8848 --data /持久化目录/lib
 - `POST /v1/releases`：`{"base_version":当前版本,"data":数据快照,"note":"发布说明"}`。版本变化返回 409，避免覆盖他人发布。
 - `POST /v1/rollback`：`{"base_version":当前版本,"version":要恢复的历史版本}`。
 
-数据格式由 `cloud_protocol.py` 定义；服务端不执行任何下载脚本。客户端还会校验执行计划、数据摘要和本机参数。兼容现有其他服务时，需要对应接口说明后再接适配层，不能只改一个服务地址便假定协议相同。
+数据格式由 `devicecheck/cloud/cloud_protocol.py` 定义；服务端不执行任何下载脚本。客户端还会校验执行计划、数据摘要和本机参数。兼容现有其他服务时，需要对应接口说明后再接适配层，不能只改一个服务地址便假定协议相同。

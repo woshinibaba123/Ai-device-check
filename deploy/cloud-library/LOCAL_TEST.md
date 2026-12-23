@@ -42,7 +42,7 @@ curl http://127.0.0.1:8848/health
 接口回归测试：
 
 ```sh
-python3 -m unittest test_cloud_library -q
+python3 -m unittest tests.cloud.test_cloud_library -q
 ```
 
 本机验证通过后，再部署到服务器 `/opt/ai-testing-workspace`，配置独立持久化目录和服务器访问地址。
@@ -62,10 +62,10 @@ python3 -m unittest test_cloud_library -q
 
 客户端同步状态保存在 `.runtime/cloud-memory/state.json`，可通过本机 `/api/cloud-memory` 获取状态；共享库面板也显示最近同步时间、待上传数量及错误。状态与数据库都应保留，避免把已导入记录重新当成本机观察。
 
-服务端新增 `cloud_memory_protocol.py`，部署包和 Docker 镜像必须同时更新。服务器 SQLite 数据库会自动创建 `memory_records` 表，原用例和发布历史保留。
+服务端新增 `devicecheck/cloud/cloud_memory_protocol.py`，部署包和 Docker 镜像必须同时更新。服务器 SQLite 数据库会自动创建 `memory_records` 表，原用例和发布历史保留。
 
 新增回归测试：
 
 ```sh
-python3 -m unittest test_cloud_memory test_cloud_library test_action_knowledge test_execution_memory test_excel_fast test_excel_ai -q
+python3 -m unittest tests.cloud.test_cloud_memory tests.cloud.test_cloud_library tests.ai.test_action_knowledge tests.ai.test_execution_memory tests.cases.test_excel_fast tests.cases.test_excel_ai -q
 ```

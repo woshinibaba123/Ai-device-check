@@ -7,7 +7,7 @@ import shutil
 import sys
 import threading
 import time
-import host_runtime
+from devicecheck.runtime import host_runtime
 
 
 def data_directory():
@@ -19,12 +19,13 @@ def data_directory():
 def prepare():
     root=data_directory();root.mkdir(parents=True,exist_ok=True)
     resources=Path(getattr(sys,'_MEIPASS',Path(__file__).resolve().parent))
-    for name in ('index.html','parsed_cases.js','cloud_library.js','cloud-defaults.json','catalog.json','model_credit_reference.json'):
+    (root/'web').mkdir(exist_ok=True)
+    for name in ('web/index.html','web/parsed_cases.js','web/cloud_library.js','cloud-defaults.json','catalog.json','model_credit_reference.json'):
         source=resources/name
         if source.resolve()!=(root/name).resolve():shutil.copy2(source,root/name)
     bundled_defaults = resources/'cloud-read-defaults.private.json'
     if bundled_defaults.is_file():
-        import cloud_library
+        from devicecheck.cloud import cloud_library
         private_defaults = cloud_library.folder(root)/'defaults.private.json'
         if not private_defaults.exists():
             cloud_library.write(private_defaults, cloud_library.read(bundled_defaults, {}), private=True)
@@ -56,7 +57,8 @@ def main():
             except Exception as error:
                 window.load_html('<h2>环境尚未配置完成</h2><p>'+html.escape(str(error))+'</p><p>详细进度记录在数据目录 desktop.log。</p>')
         webview.start(setup);return
-    import app,runtime_health
+    import app
+    from devicecheck.runtime import runtime_health
     port=int(os.environ.get('DEVICECHECK_DESKTOP_PORT','18766'))
     try:server=app.ThreadingHTTPServer(('127.0.0.1',port),app.Handler)
     except OSError:

@@ -7,7 +7,10 @@ import sys
 import uuid
 from pathlib import Path
 root=Path(__file__).resolve().parents[1];sys.path.insert(0,str(root))
-import flow_planner,http_probe,source_navigation,login_probe
+from devicecheck.cases import flow_planner
+from devicecheck.webview import http_probe
+from devicecheck.automation import source_navigation
+from devicecheck.auth import login_probe
 source=Path('/Users/apple/Documents/app-phone/app_phone')
 stage=root/'.runtime'/('http-verify-'+uuid.uuid4().hex[:12])
 log=root/'.runtime/http-observer-build.log'

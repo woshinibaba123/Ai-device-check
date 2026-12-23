@@ -17,8 +17,8 @@ OUT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "parse_repor
 
 sys.path.insert(0, PROJECT_DIR)
 
-import case_runner  # noqa: E402
-import case_workbook  # noqa: E402
+from devicecheck.cases import case_runner  # noqa: E402
+from devicecheck.cases import case_workbook  # noqa: E402
 
 
 def main():

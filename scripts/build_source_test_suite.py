@@ -2,7 +2,8 @@
 import json,re,sys,hashlib
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-import flow_planner,semantic_steps,source_navigation
+from devicecheck.cases import flow_planner, semantic_steps
+from devicecheck.automation import source_navigation
 ROOT=Path(__file__).resolve().parents[1]
 APP=Path('/Users/apple/Documents/app-phone/app_phone')
 H5=ROOT/'.runtime/source-snapshots/portal-tele-270-5eedcbfaa10c'

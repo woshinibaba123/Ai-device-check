@@ -93,14 +93,14 @@ build_prompt() {
 工作循环：
   1. 运行上面的检查命令，查看失败原因
   2. 修复问题（可能是 xlsx 用例内容问题、case_workbook/case_runner 解析逻辑问题、或缺少 AI 步骤计划；
-     如需生成 AI 步骤计划，可参考 excel_ai.py / excel_plan_cache.py，或启动 python3 app.py 后调用
+     如需生成 AI 步骤计划，可参考 devicecheck/cases/excel_ai.py / devicecheck/cases/excel_plan_cache.py，或启动 python3 app.py 后调用
      POST http://127.0.0.1:8765/api/cases/preview）
   3. 再次运行检查命令，循环直到 ok=true
 
 注意事项：
   - 不要直接修改 Downloads 下的原始 xlsx；如需改用例，先复制到项目目录（如 testdata/）再修改，
     并同步调整检查脚本中 XLSX_PATH 指向副本
-  - 项目自动化测试：$tests_summary；修复解析相关改动后建议至少回归 test_case_workbook.py 和 test_excel_ai.py
+  - 项目自动化测试：$tests_summary；修复解析相关改动后建议至少回归 tests/cases/test_case_workbook.py 和 tests/cases/test_excel_ai.py
   - 如果遇到平台额度/配额用尽（usage limit、rate limit 等），不要重试，立即输出 $QUOTA_MARKER 并正常结束本次运行
   - 只有当检查命令确认所有用例解析成功后，才输出 $DONE_MARKER
 EOF

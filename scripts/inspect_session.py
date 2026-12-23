@@ -2,7 +2,7 @@
 import sys,json,re,urllib.request
 from pathlib import Path
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-import automation
+from devicecheck.automation import automation
 opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
 def get(path):
  with opener.open('http://127.0.0.1:8200'+path,timeout=15) as r:return json.load(r)['value']

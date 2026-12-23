@@ -4,7 +4,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import host_runtime
+from devicecheck.runtime import host_runtime
 
 
 def configure(root=None):

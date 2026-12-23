@@ -1,6 +1,8 @@
 # DeviceCheck for Mac（首版）
 
-V2 首批修复已接入：已安装应用、原始安装包、源码测试构建三种运行方式；旧包页面登录验证、工具侧逻辑定位、命令耗时和历史报告保留。使用方法及当前验证范围见 [V2首版使用说明](V2首版使用说明.md)。未完成目标旧包的实机基线，候选定位规则需按实际版本验证。
+**[代码导航](代码导航.md)** · [业务模块](devicecheck/) · [前端](web/) · [测试](tests/) · [文档](docs/)
+
+V2 首批修复已接入：已安装应用、原始安装包、源码测试构建三种运行方式；旧包页面登录验证、工具侧逻辑定位、命令耗时和历史报告保留。使用方法及当前验证范围见 [V2首版使用说明](docs/V2首版使用说明.md)。未完成目标旧包的实机基线，候选定位规则需按实际版本验证。
 
 源码匹配会识别登录自定义输入框和页面字段辅助组件，跟踪页面相对导入的控制器与仓库，并按控件及其回调关联导航文字，避免借用相邻按钮的标签。AI 摘要保留目标页面入口、接口和业务成功码，H5 页面优先附带其导入的接口文件。APN 局域网操作单独标为需设备适配，不当作普通 HTTP 保存。此次证据提取升级会使旧匹配缓存失效；重新生成后，候选步骤仍须设备验证。
 
@@ -139,7 +141,7 @@ iOS 自动操作实测已通过：在临时 iPhone 17 Pro / iOS 26.3 模拟器�
 
 ## v0.6：App 内多语言批量测试
 
-勾选“将所选机型按多种 App 语言分别测试”，源码语言列表中的 10 种语言默认全选：中文简体、English、日本語、한국어、Français、Español、Deutsch、Tiếng Việt、Italiano、中文繁體。来源为当前 Flutter 项目的 DataCache.getLanguageList；云端可能只开放其中一部分。工具源码中的 LANGUAGES 为这份列表的快照，新增语种需更新 language_tests.py。
+勾选“将所选机型按多种 App 语言分别测试”，源码语言列表中的 10 种语言默认全选：中文简体、English、日本語、한국어、Français、Español、Deutsch、Tiếng Việt、Italiano、中文繁體。来源为当前 Flutter 项目的 DataCache.getLanguageList；云端可能只开放其中一部分。工具源码中的 LANGUAGES 为这份列表的快照，新增语种需更新 devicecheck/language/language_tests.py。
 
 每种语言配置：到语言列表的共同按钮路径（或逐语言覆盖）、目标选项文字、切换后的验证文字，以及可选的切换后返回路径。路径每行一个精确按钮文字。先自动登录（如果启用），再通过 App UI 切换并确认目标页面文字，然后运行探索或自定义步骤。不能使用语言选项名称本身作为验证文字。缺少语言选项或未确认标识时停止该组合，不会伪报通过。
 
@@ -208,7 +210,7 @@ PDF 依赖隔离环境：`/usr/bin/python3 -m venv .runtime/pdf-venv`，然后 `
 
 ## Excel 用例模式（v0.9）
 
-支持导入本机 XLSX、筛选手机相关用例、逐步断言和截图，并下载按原行号回填 pass/fail 的结果副本。复杂业务自然语言需要先转换成执行计划，未转换用例会明确记录待转换，不能算测试通过。详见 [用例测试说明](用例测试说明.md)。
+支持导入本机 XLSX、筛选手机相关用例、逐步断言和截图，并下载按原行号回填 pass/fail 的结果副本。复杂业务自然语言需要先转换成执行计划，未转换用例会明确记录待转换，不能算测试通过。详见 [用例测试说明](docs/用例测试说明.md)。
 
 
 ## 源码流程整理与接口观察（v1.0）
@@ -349,7 +351,7 @@ Excel 生成和 AI 计划页面增加“AI 调用实况”，显示最近 20 次
 
 脚本入库需要手动确认及服务器落盘的成功报告；失败、停止、待复核、未结束、步骤不完整或 JSON 不一致均不能入库。修改 JSON 后需重新试运行并确认。库文件保留确认时间与运行报告编号；原有未确认文件不会列入可运行脚本库。一次通过不自动代表稳定，稳定性由你根据实际运行结果手动判断。尚未接入版本兼容检查、连续运行成功率面板及 H5 模块；请按 App 版本、平台和语言分别实测。
 
-模块执行器验证：`python3 -m unittest test_module_scripts test_manual_steps test_v2_profile test_cancellation -q`。测试兼容 pytest，可在已安装 pytest 的环境中使用 `python3 -m pytest -q test_module_scripts.py`；pytest 不参与生产点击循环。
+模块执行器验证：`python3 -m unittest tests.cloud.test_module_scripts tests.cases.test_manual_steps tests.automation.test_v2_profile tests.runtime.test_cancellation -q`。测试兼容 pytest，可在已安装 pytest 的环境中使用 `python3 -m pytest -q tests/cloud/test_module_scripts.py`；pytest 不参与生产点击循环。
 
 ## 云端脚本与已解析用例
 

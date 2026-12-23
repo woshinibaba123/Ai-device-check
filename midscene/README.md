@@ -7,8 +7,8 @@ model proxy or additional API key is required.
 
 Install: `npm ci --prefix midscene --registry=https://registry.npmjs.org`
 
-Synthetic query: `python3 midscene_bridge.py --model hy4std`
-Synthetic coordinate test: `python3 midscene_bridge.py --model hy4std --locate`
+Synthetic query: `python3 -m devicecheck.vision.midscene_bridge --model hy4std`
+Synthetic coordinate test: `python3 -m devicecheck.vision.midscene_bridge --model hy4std --locate`
 
 The recovery flow uses `aiQuery` to classify an empty store page. It exposes no
 Midscene actions. Existing Appium code performs only bounded scrolling after

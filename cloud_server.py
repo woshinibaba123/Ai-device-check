@@ -7,9 +7,9 @@ import sqlite3
 from datetime import datetime,timezone
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
-import cloud_protocol as wire
+from devicecheck.cloud import cloud_protocol as wire
 from urllib.parse import urlsplit, parse_qs
-from cloud_memory_protocol import MemoryStore
+from devicecheck.cloud.cloud_memory_protocol import MemoryStore
 
 class Conflict(ValueError):pass
 

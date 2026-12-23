@@ -19,7 +19,7 @@ env.pop('DEVICECHECK_BUILD_CLOUD_DEFAULTS', None)
 with tempfile.TemporaryDirectory(prefix='devicecheck-build-') as staging:
     if args.with_cloud_read_access:
         sys.path.insert(0, str(root))
-        import cloud_library
+        from devicecheck.cloud import cloud_library
 
         cfg = cloud_library.config(root)
         token = cfg.get('read_token')

@@ -16,7 +16,7 @@ def stalled(item,job,now):
   item.update(progress_step_count=count,last_progress_at=now)
  return now-item.get('last_progress_at',item.get('launched',now))>1500
 def resumed_coverage(previous):
- import workflow_coverage
+ from devicecheck.automation import workflow_coverage
  rows=[dict(row) for row in previous.get('coverage',[])]
  final=workflow_coverage.final_return_check(rows)
  if final is not None:
@@ -28,7 +28,7 @@ def flows():
  all_flows=api('/api/preset-flows')
  selected=[f for f in all_flows if f.get('scope')=='business' or f['id']=='call-cancel']
  clean=next(f for f in all_flows if f['id']=='clean-robot');clean=dict(clean)
- html=(ROOT/'index.html').read_text();m=re.search(r'<textarea id="cleanRobotDraft"[^>]*>(.*?)</textarea>',html,re.S)
+ html=(ROOT/'web/index.html').read_text();m=re.search(r'<textarea id="cleanRobotDraft"[^>]*>(.*?)</textarea>',html,re.S)
  if m:
   clean['steps']=[m.group(1)]
   clean['readonly']=False  # Extended workflow includes rename and saved forms.
@@ -47,7 +47,7 @@ def payload(flow,fresh=False):
  stable_path=OUT/flow['id']/'generated-data.json';stable_path.parent.mkdir(parents=True,exist_ok=True)
  if stable_path.exists() and not fresh:values.update(json.loads(stable_path.read_text()))
  else:
-  import ai_operator
+  from devicecheck.ai import ai_operator
   values=ai_operator.goal_input_data('\n'.join(flow['steps']),values)
   stable_path.write_text(json.dumps(values,ensure_ascii=False,indent=2))
  goal='\n'.join(flow['steps']) if any(re.search(r'(?m)^\d+[.、]',step) for step in flow['steps']) else '\n'.join(str(i+1)+'. '+step for i,step in enumerate(flow['steps']))

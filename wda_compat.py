@@ -1,4 +1,4 @@
-import host_runtime
+from devicecheck.runtime import host_runtime
 """Avoid embedding optional Swift Testing libraries absent from the installed Xcode."""
 from pathlib import Path
 import subprocess

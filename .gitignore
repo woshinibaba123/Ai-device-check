@@ -1,6 +1,6 @@
 .runtime/
 .appium/
-reports/
+/reports/
 __pycache__/
 *.log
 *.zip

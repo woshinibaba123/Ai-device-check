@@ -1,6 +1,7 @@
 FROM python:3.12-slim
 WORKDIR /app
-COPY cloud_server.py cloud_protocol.py cloud_memory_protocol.py module_scripts.py ./
+COPY cloud_server.py ./
+COPY devicecheck/ ./devicecheck/
 RUN useradd --uid 10001 --create-home library && mkdir /data && chown library:library /data
 USER library
 EXPOSE 8848

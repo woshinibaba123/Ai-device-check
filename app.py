@@ -1,53 +1,53 @@
 #!/usr/bin/env python3
-from case_progress import CaseProgress
-import host_runtime
-import uia_health
+from devicecheck.cases.case_progress import CaseProgress
+from devicecheck.runtime import host_runtime
+from devicecheck.devices import uia_health
 import socket
 from copy import deepcopy
 import json, os, re, shutil, subprocess, sys, threading, time, uuid, urllib.request, urllib.error, urllib.parse
-import cancellation
-import runtime_health
-import session_startup
+from devicecheck.runtime import cancellation
+from devicecheck.runtime import runtime_health
+from devicecheck.devices import session_startup
 import importlib
-import popup_handler
-import source_navigation
-import build_config
-import login_probe
-import login_flow
-import ios_models
-import ios_real_device
-import matrix
-import automation
-import language_tests
-import excel_ai
-import parsed_cases
-import cloud_library
-import cloud_memory
-import language_pipeline
-import case_workbook
-import case_runner
-import flow_planner
-import form_runner
-import http_probe
-import codebuddy_bridge
-import hybrid_webview
-import manual_steps
-import module_scripts
-import preset_flows
-import ai_operator
-import setup_defaults
-import action_knowledge
-import page_diagnostics
-import web_diagnostics_source
-import diagnostic_privacy
-import semantic_steps
-import language_workflow
-import login_credential_store
-import runtime_inventory
-import execution_profile
-import app_adapter
-import backend_diagnostics
-import run_events
+from devicecheck.automation import popup_handler
+from devicecheck.automation import source_navigation
+from devicecheck.runtime import build_config
+from devicecheck.auth import login_probe
+from devicecheck.auth import login_flow
+from devicecheck.devices import ios_models
+from devicecheck.devices import ios_real_device
+from devicecheck.runtime import matrix
+from devicecheck.automation import automation
+from devicecheck.language import language_tests
+from devicecheck.cases import excel_ai
+from devicecheck.cases import parsed_cases
+from devicecheck.cloud import cloud_library
+from devicecheck.cloud import cloud_memory
+from devicecheck.language import language_pipeline
+from devicecheck.cases import case_workbook
+from devicecheck.cases import case_runner
+from devicecheck.cases import flow_planner
+from devicecheck.automation import form_runner
+from devicecheck.webview import http_probe
+from devicecheck.ai import codebuddy_bridge
+from devicecheck.webview import hybrid_webview
+from devicecheck.cases import manual_steps
+from devicecheck.cloud import module_scripts
+from devicecheck.cases import preset_flows
+from devicecheck.ai import ai_operator
+from devicecheck.runtime import setup_defaults
+from devicecheck.ai import action_knowledge
+from devicecheck.reports import page_diagnostics
+from devicecheck.webview import web_diagnostics_source
+from devicecheck.reports import diagnostic_privacy
+from devicecheck.cases import semantic_steps
+from devicecheck.language import language_workflow
+from devicecheck.auth import login_credential_store
+from devicecheck.runtime import runtime_inventory
+from devicecheck.automation import execution_profile
+from devicecheck.devices import app_adapter
+from devicecheck.reports import backend_diagnostics
+from devicecheck.reports import run_events
 import hashlib
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -351,7 +351,7 @@ def run_job(jid, cfg):
             data=capture_android_png(android_tools()[0],device,lambda args:control.call(lambda:subprocess.run(args,capture_output=True,timeout=15,check=True,**host_runtime.background_process_options())))
         else:data = base64.b64decode(request('GET', f'/session/{sid}/screenshot'))
         if login_evidence:
-            from screenshot_privacy import mask
+            from devicecheck.reports.screenshot_privacy import mask
             try:
                 current=automation.parse_ui(request('GET',f'/session/{sid}/source'))
                 if automation.signature(current)!=automation.signature(nodes):return False
@@ -417,7 +417,7 @@ def run_job(jid, cfg):
         job['execution_profile']={'mode':cfg['execution_mode'],'preserves_installed_data':cfg['execution_mode']=='installed','login_verification':proof}
         job['capabilities']={'native_tree':'not_checked','webview_dom':'not_checked','network_observer':'unavailable','route_observer':'unavailable'}
         recorder=run_events.Recorder(folder,job)
-        import runtime_metrics
+        from devicecheck.runtime import runtime_metrics
         metrics_token=runtime_metrics.recorder.set(recorder)
         recorder.emit('run_started',mode=cfg['execution_mode'],login_verification=proof)
         adapter=app_adapter.load(cfg.get('adapter_id'))
@@ -806,7 +806,7 @@ def run_job(jid, cfg):
         if module_auth:
             log('本批优先使用当前会话检查用例入口，入口缺失时使用模块关联账号重试。')
         if module_auth and isolated_auth:
-            import auth_case_setup
+            from devicecheck.auth import auth_case_setup
             def reset_login_test_app():
                 package=explorer.app_package
                 explorer.call('POST',explorer.base+'/appium/device/terminate_app',{'appId':package})
@@ -815,14 +815,14 @@ def run_job(jid, cfg):
                 explorer.call('POST',explorer.base+'/appium/device/activate_app',{'appId':package})
             auth_case_setup.install(explorer,login_cfg,reset_login_test_app,log,control.sleep,cfg.get('language'),account_logins)
         elif module_auth:
-            import auth_case_setup
+            from devicecheck.auth import auth_case_setup
             auth_case_setup.install_app_logout(explorer,login_cfg,log,control.sleep,cfg.get('language'),account_logins)
         elif app_logout_auth:
-            import auth_case_setup
+            from devicecheck.auth import auth_case_setup
             log('本批先执行登录后用例，再通过 App 内退出登录准备登录类用例。')
             auth_case_setup.install_app_logout(explorer,login_cfg,log,control.sleep,cfg.get('language'))
         elif isolated_auth:
-            import auth_case_setup
+            from devicecheck.auth import auth_case_setup
             def reset_login_test_app():
                 package=explorer.app_package
                 explorer.call('POST',explorer.base+'/appium/device/terminate_app',{'appId':package})
@@ -1218,7 +1218,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status); self.send_header('Cache-Control','no-store'); self.send_header('Content-Type', 'application/json; charset=utf-8'); self.end_headers(); self.wfile.write(body)
     def do_GET(self):
         if self.path=='/cloud_library.js':
-            body=(ROOT/'cloud_library.js').read_bytes()
+            body=(ROOT/'web/cloud_library.js').read_bytes()
             self.send_response(200);self.send_header('Content-Type','text/javascript; charset=utf-8');self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(body);return
         if self.path=='/api/cloud-library':return self.send_json(cloud_library.status(ROOT))
         if self.path=='/api/cloud-memory':
@@ -1235,7 +1235,7 @@ class Handler(BaseHTTPRequestHandler):
             try:return self.send_json(cloud_library.history(ROOT))
             except ValueError as error:return self.send_json({'error':str(error)},400)
         if self.path=='/parsed_cases.js':
-            body=(ROOT/'parsed_cases.js').read_bytes()
+            body=(ROOT/'web/parsed_cases.js').read_bytes()
             self.send_response(200);self.send_header('Content-Type','text/javascript; charset=utf-8');self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(body);return
         if self.path=='/api/parsed-cases':
             store=parsed_cases.Store(ROOT/'.runtime/parsed-case-library')
@@ -1266,7 +1266,7 @@ class Handler(BaseHTTPRequestHandler):
             jid=self.path.rsplit('/',1)[-1]
             with LOCK: job=json.loads(json.dumps(JOBS.get(jid)))
             if not job:return self.send_json({'error':'任务不存在'},404)
-            import html_report
+            from devicecheck.reports import html_report
             body=html_report.render(job).encode('utf-8')
             self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Cache-Control','no-store');self.end_headers();self.wfile.write(body);return
         if self.path.startswith('/api/pdf/'):
@@ -1300,7 +1300,7 @@ class Handler(BaseHTTPRequestHandler):
             if rows is None:return self.send_json({'error':'任务不存在'},404)
             return self.send_json(rows)
         if self.path in ('/api/jobs','/api/jobs?summary=1'):
-            import history_retention
+            from devicecheck.reports import history_retention
             with LOCK:
                 if time.monotonic()-getattr(history_retention,'last_check',-100000)>3600:
                     try:history_retention.prune(ROOT,JOBS,deep=False)
@@ -1319,9 +1319,9 @@ class Handler(BaseHTTPRequestHandler):
             try:return self.send_json(codebuddy_bridge.generation_status(self.path.rsplit('/',1)[-1]))
             except ValueError as error:return self.send_json({'error':str(error)},404)
         file_path=urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
-        target = ROOT / ('index.html' if file_path == '/' else file_path.lstrip('/'))
+        target = ROOT / ('web/index.html' if file_path in ('/', '/index.html') else file_path.lstrip('/'))
         target = target.resolve()
-        if (target != ROOT / 'index.html' and ROOT / 'reports' not in target.parents) or not target.is_file(): return self.send_error(404)
+        if (target != ROOT / 'web/index.html' and ROOT / 'reports' not in target.parents) or not target.is_file(): return self.send_error(404)
         self.send_response(200); self.send_header('Cache-Control', 'no-store'); self.send_header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' if target.suffix == '.xlsx' else 'image/jpeg' if target.suffix.lower() in ('.jpg','.jpeg') else 'image/png' if target.suffix == '.png' else 'application/json' if target.suffix == '.json' else 'text/plain; charset=utf-8' if target.suffix in ('.log', '.xml', '.md') else 'text/html; charset=utf-8'); self.end_headers(); self.wfile.write(target.read_bytes())
     def do_POST(self):
         if self.headers.get('Origin') not in (None, 'http://127.0.0.1:'+str(self.server.server_port)): return self.send_json({'error': '来源不允许'}, 403)
