@@ -196,7 +196,9 @@ class CoverageTests(unittest.TestCase):
         config={'goal':'检查呼叫任务页面','checkpoints':[],'share_page':True,'max_actions':3,'seconds':90,'data':{}}
         page=({'text':'测试页面','controls':[]},{},'<root/>','fingerprint')
         with patch.object(ai_operator,'observe',return_value=page),patch.object(visual_flow,'step',return_value={'action':'blocked','reason':'无可用机器人'}):
-            result=ai_operator.run(Device(),config,ask=Mock(side_effect=ValueError('AI 请求超时')))
+            device=Device()
+            device.device_id='test-android'
+            result=ai_operator.run(device,config,ask=Mock(side_effect=ValueError('AI 请求超时')))
         self.assertTrue(any(r['action']=='decision_timeout_to_visual' for r in result['recoveries']))
         self.assertEqual(result['steps'],[])
 

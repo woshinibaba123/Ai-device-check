@@ -202,6 +202,27 @@ class AuthCasesTests(unittest.TestCase):
         explorer.tap.assert_not_called()
         explorer.call.assert_not_called()
 
+    def test_empty_login_surface_reopens_once_then_logs_out(self):
+        blank='<hierarchy><node package="com.example" class="android.view.View"/></hierarchy>'
+        def page(*ids):
+            return '<hierarchy>'+''.join('<node package="com.example" resource-id="'+key+'"/>' for key in ids)+'</hierarchy>'
+        login='<hierarchy><node package="com.example" class="android.widget.EditText" resource-id="login-account"/><node package="com.example" resource-id="login-switch-mode"/></hierarchy>'
+        e=SimpleNamespace(app_package='com.example',platform='Android',base='/session/test',
+                          stopped=lambda:False,call=Mock(),log=Mock(),tap=Mock(),back=Mock())
+        e.settled_source=Mock(side_effect=[blank,page('mine-tab'),page('mine-general-settings'),
+                              page('settings-account-management'),page('account-logout'),login])
+        auth_case_setup.open_login_by_logout(e,lambda _:None)
+        self.assertEqual([c.args[1].split('/')[-1] for c in e.call.call_args_list],
+                         ['terminate_app','activate_app'])
+        self.assertEqual([c.args[0]['id'] for c in e.tap.call_args_list],
+                         ['mine-tab','mine-general-settings','settings-account-management','account-logout'])
+        e.call.reset_mock()
+        e.settled_source=Mock(return_value=blank)
+        with self.assertRaises(auth_case_setup.LoginPageRecoveryBlocked):
+            auth_case_setup.open_login_by_logout(e,lambda _:None)
+        self.assertEqual(e.call.call_count,2)
+        self.assertEqual(e.settled_source.call_count,3)
+
     def test_unrecognized_login_start_reports_page_without_reopening_app(self):
         explorer=SimpleNamespace(app_package='com.example',stopped=lambda:False,
                                  tap=Mock(),back=Mock(),call=Mock())

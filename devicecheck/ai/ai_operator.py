@@ -456,6 +456,10 @@ def observe_webview(e):
     return evidence,targets,'<hierarchy/>',fingerprint
 
 
+class EmptyObservation(TimeoutError):
+    """A successful native read without any visible controls or text."""
+
+
 def observe(e):
     if getattr(e,'prefer_webview',False):
         try:return observe_webview(e)
@@ -517,7 +521,7 @@ def observe(e):
     clean = lambda value: automation.redact(value, e.secrets)
     evidence = {'text': clean('\n'.join(texts))[:10000], 'route': clean(route.split('?')[0]), 'controls': [{**c, 'text': clean(c['text'])} for c in public]}
     if not evidence['text'].strip() and not evidence['controls']:
-        raise TimeoutError('页面控件树为空，切换视觉观察，不等待空结构')
+        raise EmptyObservation('页面控件树为空，切换视觉观察，不等待空结构')
     fingerprint = hashlib.sha256(json.dumps([evidence, targets], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
     return evidence, targets, source, fingerprint
 
@@ -683,7 +687,9 @@ def run(e, config, progress=lambda result: None, ask=None, clock=time.monotonic,
     e._password_preview_active=False
     e._password_entry_on_home=False
     local_data = goal_input_data(cfg['goal'],cfg['data'])
-    if fast_plan and fast_plan.get('kind') == 'store_lookup':fast_plan['first_result']=True
+    if fast_plan and fast_plan.get('kind') == 'store_lookup':
+        fast_plan['first_result']=bool(re.search(
+            r'(?:选择|点击|进入|选取)(?:门店搜索结果的?第[一1][个条张]|第[一1][个条张]门店)',cfg['goal']))
     if fast_plan and fast_plan.get('kind') == 'store_lookup' and fast_plan.get('query'):
         local_data['__goal_store_name'] = fast_plan['query']
     cfg['data'] = local_data
@@ -753,6 +759,12 @@ def run(e, config, progress=lambda result: None, ask=None, clock=time.monotonic,
     start_backs=0
     start_empty_reads=0
     store_loading_started = None
+    store_loading_fingerprint = None
+    store_unchanged_reads = 0
+    # 60s at the normal 0.8s polling interval, even with an injected frozen clock.
+    store_loading_polls = 0
+    visual_idle_rounds = 0
+    visual_idle_scene = None
     e.visual_source_fallback = True
     visual_cursor = 0
     visual_preferred = cfg.get('visual_only') is True
@@ -836,6 +848,13 @@ def run(e, config, progress=lambda result: None, ask=None, clock=time.monotonic,
             except (RuntimeError, TimeoutError) as error:
                 if not visual_preferred and not isinstance(error,TimeoutError) and not any(t in str(error).lower() for t in ('timeout','timed out','超时','accessibilitynodeinfo')):
                     raise
+                if (isinstance(error,EmptyObservation) and not clean_card_opened and fast_plan
+                        and fast_plan.get('kind')=='store_lookup' and fast_plan.get('cursor')==3
+                        and empty_store_rounds<2):
+                    empty_store_rounds+=1
+                    result['steps'].append({'round':index+1,'action':'wait','origin':'local_store_loading','result':'executed'})
+                    control.sleep(.8)
+                    continue
                 if not visual_preferred:e.log('本轮控件树已超时，后续导航优先 Midscene/ADB，不再重复读取控件树。')
                 visual_preferred = True
                 observation_failed=str(error)!='alternate observation selected'
@@ -868,12 +887,9 @@ def run(e, config, progress=lambda result: None, ask=None, clock=time.monotonic,
                                 visual_preferred=True
                                 e.log('导航栏缓存未匹配，但当前门店设备列表身份已核对，继续查找机器人。')
                                 continue
-                            start_pending=False
-                            fast_plan=None
-                            visual_preferred=True
-                            e.log('起点缓存和 DOM 均不可用，转入共用视觉执行器，根据当前画面继续完整目标。')
-                            result['recoveries'].append({'action':'start_to_shared_visual'})
-                            continue
+                            result['termination']='start_page_unreadable'
+                            result['termination_detail']='无法确认门店导航起点，未执行后续操作。'
+                            break
                         fast_plan['cursor']=1
                         start_pending=False
                         result['steps'].append({'elapsed_ms':round((time.monotonic()-round_started)*1000,1), 'round':index+1,'action':'tap','label':'门店','origin':'start_verified_cache','result':'executed'})
@@ -917,13 +933,7 @@ def run(e, config, progress=lambda result: None, ask=None, clock=time.monotonic,
                         result['model_calls']+=detail.get('model_calls',1)
                         AndroidVisual(e).input_search(fast_plan['query'])
                     except ValueError as failure:
-                        if cfg.get('midscene_first') and not visual_fallback_used:
-                            visual_fallback_used=True
-                            visual_preferred=True
-                            # Keep recovery on the selected channel; a parse error does not prove UIA2 healthy.
-                            e.log('Midscene 当前步骤失败，保留阶段并使用备用观察重试一次：'+str(failure))
-                            result['recoveries'].append({'action':'midscene_to_ai','reason':str(failure)})
-                            continue
+                        # Input may already have been sent. Never replay this write blindly.
                         result['termination']='visual_store_search_blocked'
                         result['termination_detail']=str(failure)
                         break
@@ -942,7 +952,7 @@ def run(e, config, progress=lambda result: None, ask=None, clock=time.monotonic,
                         def note_store_query():
                             result['model_calls']+=1
                             progress(result)
-                        store_result=visual_store.enter(e,fast_plan['query'],cfg,timeout=min(150,max(1,cfg['seconds']-(clock()-started))),on_query=note_store_query)
+                        store_result=visual_store.enter(e,fast_plan['query'],dict(cfg,first_result=fast_plan.get('first_result',False)),timeout=min(150,max(1,cfg['seconds']-(clock()-started))),on_query=note_store_query)
                     except ValueError as failure:
                         if cfg.get('midscene_first') and not visual_fallback_used and '已点击门店卡片' not in str(failure):
                             visual_fallback_used=True
@@ -957,7 +967,7 @@ def run(e, config, progress=lambda result: None, ask=None, clock=time.monotonic,
                     for prior in result['steps']:
                         if prior.get('origin')=='midscene_store_search':prior['verification']='search_text_verified'
                     fast_plan['cursor']=3
-                    result['steps'].append({'elapsed_ms':round((time.monotonic()-round_started)*1000,1), 'round':index+1,'action':'tap','origin':'midscene_store_result','label':automation.redact(fast_plan['query'],e.secrets),'result':'executed','entry_clicked':True,'selected_store':automation.redact(store_result.get('selected_store',''),e.secrets),'selection_policy':'first_result'})
+                    result['steps'].append({'elapsed_ms':round((time.monotonic()-round_started)*1000,1), 'round':index+1,'action':'tap','origin':'midscene_store_result','label':automation.redact(fast_plan['query'],e.secrets),'result':'executed','entry_clicked':True,'selected_store':automation.redact(store_result.get('selected_store',''),e.secrets),'selection_policy':store_result.get('selection_policy','exact')})
                     progress(result)
                     visual_preferred=True
                     continue
@@ -1054,6 +1064,16 @@ def run(e, config, progress=lambda result: None, ask=None, clock=time.monotonic,
 
                     if action!='done':
                         workflow_coverage.record(result['coverage'],next_step.get('observations'),index+1)
+                    if action in ('wait','reobserve') and pending_checks == workflow_coverage.pending(result['coverage']):
+                        scene = next_step.get('_scene')
+                        visual_idle_rounds = visual_idle_rounds + 1 if scene == visual_idle_scene else 1
+                        visual_idle_scene = scene
+                        if visual_idle_rounds >= 8:
+                            result['termination'] = 'visual_flow_blocked'
+                            result['termination_detail'] = '连续八轮视觉等待未发现页面变化或新增检查证据，停止请求模型。'
+                            break
+                    else:
+                        visual_idle_rounds = 0
                     if action in ('done', 'blocked'):
                         missing=workflow_coverage.pending(result['coverage'])
                         if action=='done' and missing:
@@ -1296,10 +1316,11 @@ def run(e, config, progress=lambda result: None, ask=None, clock=time.monotonic,
                     e.log('当前屏未找到目标清洁机器人，向下滚动查找（'+str(clean_scan_count + 1)+'/8）。')
             if decision is None and cfg.get('local_store_navigation') and fast_plan and fast_plan.get('kind')=='store_lookup' and fast_plan.get('cursor',0)>=3 and evidence.get('route','') in ('','/main/agent','/store/main') and not any(c['id'].startswith('w') for c in evidence['controls']):
                 if store_loading_started is None:store_loading_started=clock()
-                if clock()-store_loading_started < 60:
+                if clock()-store_loading_started < 60 and store_loading_polls < 75:
+                    store_loading_polls += 1
                     decision={'action':'wait','origin':'local_store_loading'}
                 else:
-                    decision={'action':'blocked','origin':'local_store_loading','reason':'目标门店60秒内未出现可识别机器人列表或引导，未请求AI盲选。'}
+                    decision={'action':'blocked','origin':'local_store_loading','reason':'目标门店加载等待已达上限，未出现可识别机器人列表或引导，未请求AI盲选。'}
         if decision is None and pending:
             decision = ai_fastpath.queued_step(pending.pop(0), evidence)
             if decision is None:
@@ -1371,7 +1392,7 @@ def run(e, config, progress=lambda result: None, ask=None, clock=time.monotonic,
                     decision_parse_retries=0
                 elif not fast or 'AI 请求超时' not in str(error):
                     raise
-                if 'AI 请求超时' in str(error) and e.platform=='Android' and not visual_fallback_used:
+                if 'AI 请求超时' in str(error) and e.platform=='Android' and getattr(e,'device_id','') and not visual_fallback_used:
                     visual_fallback_used=True
                     visual_preferred=True
                     pending.clear()
@@ -1471,6 +1492,11 @@ def run(e, config, progress=lambda result: None, ask=None, clock=time.monotonic,
             if not isinstance(error,TimeoutError) and not any(t in str(error).lower() for t in ('timeout','timed out','超时','accessibilitynodeinfo')):raise
             cached_page=None
             visual_preferred=True
+            stale_decisions += 1
+            if stale_decisions >= 3:
+                result['termination'] = 'page_revalidation_stalled'
+                result['termination_detail'] = '连续三次点击前复核未通过，未执行旧操作，请复核设备状态。'
+                break
             e.log('点击前控件树读取超时，丢弃旧决策，下一轮重新定位。')
             continue
         if new_fingerprint != fingerprint:
@@ -1479,7 +1505,7 @@ def run(e, config, progress=lambda result: None, ask=None, clock=time.monotonic,
             stale_decisions += 1
             if stale_decisions >= 3:
                 result['termination'] = 'page_revalidation_stalled'
-                result['termination_detail'] = '连续三轮点击前复核发现页面变化，旧操作均未执行，保留现场待复核。'
+                result['termination_detail'] = '连续三轮点击前复核未通过，旧操作均未执行，保留现场待复核。'
                 e.log(result['termination_detail'])
                 break
             progress(result)
@@ -1581,8 +1607,13 @@ def run(e, config, progress=lambda result: None, ask=None, clock=time.monotonic,
                         verification = parse_verification(ask(verify_prompt, cfg.get('model', ''), cfg.get('region', 'cn'), stopped=e.stopped, timeout=min(60 if fast else 180, remaining)))
                         break
                     except ValueError as error:
+                        if 'AI 请求超时' in str(error):
+                            result['termination']='verification_timeout'
+                            result['termination_detail']='结果核对超时，保留已执行记录，等待复核。'
+                            break
                         e.log('结果核对响应无效，保留全部已执行记录：' + str(error))
                         verify_prompt += '\n上次核对格式无效，仅返回完整JSON：{"satisfied":false,"evidence":[]}；依据真实证据填写。'
+                if result.get('termination')=='verification_timeout':break
                 if verification is None:
                     result['termination'] = 'verification_unavailable'
                     result['termination_detail'] = '结果核对响应无效或超时，限次重试未成功；已保留实际操作记录，不判通过。'
@@ -1699,6 +1730,10 @@ def run(e, config, progress=lambda result: None, ask=None, clock=time.monotonic,
         signature = (fingerprint, action, decision.get('target'), decision.get('data_key'))
         repeated = repeated + 1 if signature == previous else 0
         previous = signature
+        if repeated and action=='tap' and not getattr(e,'prefer_webview',False):
+            result['termination']='repeated_action'
+            result['termination_detail']='页面未变化，已阻止重复点击相同控件。'
+            break
         if repeated >= 2 and decision.get('origin') != 'local_store_loading':
             if getattr(e,'prefer_webview',False) is True:
                 recovery=skip_stalled_check(fresh,result['steps'],result.setdefault('blocked_items',[]),cfg['goal'],'repeated_action',index+1)

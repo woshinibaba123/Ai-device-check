@@ -1,0 +1,78 @@
+{
+  "requires": [],
+  "steps": [
+    {
+      "action": "tap",
+      "by": "id",
+      "value": "login-staff-entry"
+    },
+    {
+      "action": "assert",
+      "by": "id",
+      "value": "staff-login-nickname"
+    },
+    {
+      "action": "clear",
+      "by": "id",
+      "value": "staff-login-nickname"
+    },
+    {
+      "action": "assert_input",
+      "by": "id",
+      "value": "staff-login-nickname",
+      "text": ""
+    },
+    {
+      "action": "input_robot_test_number",
+      "by": "id",
+      "value": "staff-login-robot-number"
+    },
+    {
+      "action": "wait_robot_number",
+      "seconds": 6,
+      "by": "id",
+      "value": "staff-login-robot-number"
+    },
+    {
+      "action": "check_staff_agreement"
+    },
+    {
+      "action": "assert_input",
+      "by": "id",
+      "value": "staff-login-nickname",
+      "text": ""
+    },
+    {
+      "action": "tap",
+      "by": "id",
+      "value": "staff-login-next"
+    },
+    {
+      "action": "assert_staff_nickname_required",
+      "seconds": 4
+    },
+    {
+      "action": "input",
+      "by": "id",
+      "value": "staff-login-nickname",
+      "text": "测试昵称"
+    },
+    {
+      "action": "assert_input",
+      "by": "id",
+      "value": "staff-login-nickname",
+      "text": "测试昵称"
+    },
+    {
+      "action": "tap",
+      "by": "id",
+      "value": "staff-login-next"
+    },
+    {
+      "action": "assert",
+      "by": "id",
+      "value": "staff-machine-model"
+    }
+  ],
+  "start_state": "login"
+}

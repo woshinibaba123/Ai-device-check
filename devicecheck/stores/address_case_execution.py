@@ -30,12 +30,16 @@ def card(store):
             xpath_literal(store)+']]')
 
 
-STORE_LINE = re.compile(r'^[ \t]*(?:【\d+】[ \t]*)?测试门店[ \t]*[：:][ \t]*([^\r\n]*)', re.M)
+STORE_LINE = re.compile(r'^[ \t]*(?:【\d+】[ \t]*)?测试门店[ \t]*[：:=＝][ \t]*([^\r\n]*)', re.M)
+
+
+def test_stores(data):
+    return {name.strip() for name in STORE_LINE.findall(data) if name.strip()}
 
 
 def bind_test_store(plan, data):
     """Bind one store after rebuilding and scoping the address workflow."""
-    targets = {name.strip() for name in STORE_LINE.findall(data) if name.strip()}
+    targets = test_stores(data)
     if not targets:
         return plan
     steps = plan['steps']
@@ -45,7 +49,19 @@ def bind_test_store(plan, data):
         return plan
     sources = {s['text'] for s in steps if s['action'] == 'web_input'
                and s.get('value') in fields and s.get('text')}
-    if not sources or sources == {'${storefront_store}'}:
+    if any(s['action']=='web_select_storefront_store' for s in steps):
+        if len(targets)!=1 or sources-targets-{'${storefront_store}'}:
+            raise ValueError('测试门店或搜索目标不唯一，请核对测试数据和运行步骤')
+        target=next(iter(targets))
+        bound=list(steps)
+        for index,step in enumerate(steps):
+            if step['action']=='web_select_storefront_store':
+                bound[index]={**step,'target_store':target}
+                break
+            if step['action']=='web_input' and step.get('value') in fields and not step.get('text'):
+                bound[index]={**step,'text':target}
+        return {**plan,'steps':bound}
+    if not sources:
         return plan
     if len(targets) != 1 or len(sources) != 1:
         raise ValueError('测试门店或搜索目标不唯一，请核对测试数据和运行步骤')

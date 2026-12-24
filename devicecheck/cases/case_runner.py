@@ -3,6 +3,7 @@ import json
 from collections import deque
 from contextlib import ExitStack
 import re
+from devicecheck.cases.login_setup import LOGIN_MODES, EMPTY_ACCOUNT, prepare_plan
 import time
 from devicecheck.automation import automation
 from devicecheck.auth import login_flow
@@ -17,6 +18,7 @@ from devicecheck.cases import excel_execution_policy as excel_policy
 from devicecheck.cases import parsed_cases
 from devicecheck.automation import save_outcomes
 from devicecheck.stores import address_case_execution
+from devicecheck.cases import data_variables
 from devicecheck.stores import address_selectors
 
 ALIASES={
@@ -32,7 +34,7 @@ ALIASES={
 ALLOWED={'scroll','tap','input','clear','input_local','input_secret','save','dispatch','assert','assert_absent','assert_enabled','assert_count','assert_selected','assert_route','assert_input','assert_location_prompt','back','wait','screenshot','workflow_case','record'} | hybrid_webview.WEB_ACTIONS
 ALLOWED.add('storefront_media')
 REGISTRATION_ACTIONS={'input_robot_test_number','wait_robot_number','assert_registration_info',
-                      'check_staff_agreement','assert_staff_machine_info','advance_registration_machine'}
+                      'check_staff_agreement','assert_staff_nickname_required','assert_staff_machine_info','advance_registration_machine'}
 ALLOWED.update(REGISTRATION_ACTIONS)
 
 def compile_linear(steps_text,expected_text):
@@ -58,7 +60,7 @@ def compile_linear(steps_text,expected_text):
         else:return None
     return {'steps':steps} if steps else None
 
-def validate_plan(plan, require_assertion=True):
+def validate_plan(plan, require_assertion=True, *, template=False):
     if not isinstance(plan,dict):raise ValueError('执行计划必须为 JSON 对象')
     start_state=plan.get('start_state','home')
     observing=plan.get('execution_policy')==excel_policy.POLICY
@@ -67,7 +69,7 @@ def validate_plan(plan, require_assertion=True):
     if not isinstance(steps,list) or not 1<=len(steps)<=80 or not isinstance(requires,list) or len(requires)>20:raise ValueError('需有 1～80 个步骤，最多 20 个前置断言')
     if any(isinstance(s,dict) and s.get('action') in ('record','web_observe') for s in steps) and not observing:raise ValueError('观察记录步骤仅允许Excel观察模式')
     storefront_store_selected=False
-    for step in requires+steps:
+    for index,step in enumerate(requires+steps):
         if isinstance(step,dict) and step.get('action') in ('assert_enabled','assert_location_prompt') and type(step.get('enabled')) is not bool:raise ValueError('enabled断言需要布尔值')
         if isinstance(step,dict) and step.get('action')=='assert_count' and (type(step.get('count')) is not int or not 0<=step['count']<=1000):raise ValueError('count断言需要0～1000整数')
         if not isinstance(step,dict) or step.get('action') not in ALLOWED:raise ValueError('未知用例操作')
@@ -80,6 +82,10 @@ def validate_plan(plan, require_assertion=True):
         if isinstance(step.get('value'),str) and '${storefront_store_id}' in step['value']:
             if not storefront_store_selected or step.get('by')!='xpath' or step['action'] not in ('web_assert','web_tap'):
                 raise ValueError('须先随机选择门店，再通过 XPath 核对所选门店')
+        if step['action']=='assert_staff_nickname_required':
+            previous=steps[index-len(requires)-1] if index>len(requires) else {}
+            if (previous.get('action'),previous.get('by'),previous.get('value'))!=('tap','id','staff-login-next'):
+                raise ValueError('昵称提示断言必须紧跟店员登录下一步')
         if step['action'] in REGISTRATION_ACTIONS:
             if start_state!='login' or step.get('by','id')!='id':
                 raise ValueError('注册机编操作仅支持登录起点和原生 ID')
@@ -101,7 +107,7 @@ def validate_plan(plan, require_assertion=True):
         if step['action']=='web_assert' and 'text' in step and (not isinstance(step['text'],str) or not 0<len(step['text'])<=1024):raise ValueError('H5 预期文字无效')
         if step['action']=='workflow_case' and step.get('value') not in ('configure','login','language_page','language_switch','language_all','language_all_full','language_all_restore','language_all_full_restore','language_persistence','language_persistence_zh','language_restore_logout','logout','logout_relogin'):raise ValueError('未知专用回归阶段')
         if step.get('action') in ('input','assert_input','web_input','web_assert_input') and re.search(r'\$\{(?:test_account|test_password|account|password)\}',step.get('text','')):raise ValueError('登录凭据占位符不能作为实际输入，请使用专用登录流程')
-        if step.get('action') in ('input','assert_input','web_input','web_assert_input') and step.get('text')!='${storefront_store}' and re.search(r'\$\{[^}]+\}',step.get('text','')):raise ValueError('测试数据占位符尚未绑定，不能把变量名称直接填入表单')
+        if not template and step.get('action') in ('input','assert_input','web_input','web_assert_input') and step.get('text')!='${storefront_store}' and re.search(r'\$\{[^}]+\}',step.get('text','')):raise ValueError('测试数据占位符尚未绑定，不能把变量名称直接填入表单')
         if step['action']=='scroll' and (type(step.get('times',1)) is not int or not 1<=step.get('times',1)<=5):raise ValueError('scroll times must be 1..5')
         if step['action']=='wait' and not 0<=float(step.get('seconds',1))<=10:raise ValueError('单次等待不能超过 10 秒')
         allowed_by=('text','css','xpath') if step['action'] in hybrid_webview.WEB_ACTIONS else ('label','id','xpath','field','target')
@@ -134,6 +140,11 @@ def validate_plan(plan, require_assertion=True):
     if policy is not None and policy!=excel_policy.POLICY:raise ValueError('未知Excel执行规则')
     return {'requires':requires,'steps':steps,**({'execution_policy':policy} if policy else {}),**({'start_state':start_state} if start_state!='home' else {})}
 
+def login_store_name(data):
+    match=re.search(r'登录门店[ \t]*[：:=＝][ \t]*([^\r\n；;，。]+)',data)
+    return match[1].strip() if match else ''
+
+
 def compile_case(case,override=None,index=None):
     if not case['mobile']:return None,case['scope_reason']
     if not case['steps'].strip() or not case['expected'].strip():return None,'缺少操作步骤或预期结果'
@@ -141,27 +152,34 @@ def compile_case(case,override=None,index=None):
     raw=override if override is not None else case.get('plan_text','')
     if raw or case.get('ai_pending'):
         try:
-            plan=(validate_plan(json.loads(raw) if isinstance(raw,str) else raw,
+            template=json.loads(raw) if isinstance(raw,str) and raw else raw
+            has_variables=any(data_variables.references(template))
+            resolved=data_variables.resolve(template,case.get('test_data',''))
+            plan=(validate_plan(resolved,
                                 require_assertion=not bool(case.get('ai_incomplete'))) if raw else None)
             if address_selectors.uses_ids(plan):
                 plan=address_selectors.map_plan(plan,address_selectors.for_workflow)
-            replacement=address_case_execution.execution_plan(case,plan) if override is None else None
+            replacement=address_case_execution.execution_plan(case,plan) if override is None and not has_variables else None
             if replacement:
                 plan=validate_plan(replacement)
             elif plan is None:
                 return None,case['ai_pending']
-            elif override is None:
+            elif override is None and not has_variables:
                 plan=excel_policy.repair_saved_search(plan,case['steps'])
             plan=address_case_execution.scope_plan(plan)
-            if override is None and case.get('sheet')=='已解析用例':
+            if case.get('sheet')=='已解析用例':
                 plan=address_case_execution.bind_test_store(plan,case.get('test_data',''))
             plan=excel_policy.bind_distance_confirmation(plan,case['steps'],case['expected'],case.get('title',''))
-            return plan,''
+            return prepare_plan(plan,case),''
+        except data_variables.DataError as error:return None,'测试数据错误：'+str(error)
         except (ValueError,TypeError,KeyError) as error:return None,'执行计划无效：'+str(error)
-    form=flow_planner.compile_form(case,index)
-    if form:
-        try:return validate_plan(form),''
+    # Bind generated local plans after parsing the business text, never before.
+    def local_plan(candidate):
+        try:return validate_plan(data_variables.resolve(candidate,case.get('test_data',''))),''
+        except data_variables.DataError as error:return None,'测试数据错误：'+str(error)
         except ValueError as error:return None,'表单流程需专用适配：'+str(error)
+    form=flow_planner.compile_form(case,index)
+    if form:return local_plan(form)
     pre=case.get('precondition','').strip()
     clean=lambda text:re.sub(r'【\d+】','',text).strip().rstrip('。')
     text=clean(case['steps']);expected=clean(case['expected'])
@@ -177,7 +195,7 @@ def compile_case(case,override=None,index=None):
             return validate_plan({'steps':navigation+[{'action':'back'},{'action':'assert_selected','value':'首页'}]}),''
         placeholder=re.fullmatch(r'搜索框内默认显示文案["“](.+?)["”]',expected)
         if text=='查看搜索框内文案' and placeholder:
-            return validate_plan({'steps':navigation+[{'action':'assert','value':placeholder[1]}]}),''
+            return local_plan({'steps':navigation+[{'action':'assert','value':placeholder[1]}]})
         if text in ('点击"我的"','点击“我的”') and expected=='进入我的学习页面，包括我的收藏/我的学习':
             return validate_plan({'steps':navigation+[{'action':'tap','value':'我的'},{'action':'assert','value':'我的收藏'},{'action':'assert','value':'我的学习'}]}),''
     if pre=='账号有学习中心权限' and text=='在首页点击学习中心入口\n解决方案、课程中心、我的tab页相互切换' and expected=='默认进入"解决方案"tab页\n进入对应页面，且无异常':
@@ -186,7 +204,7 @@ def compile_case(case,override=None,index=None):
     # Longer business descriptions need explicit steps/assertions, not guessed clicks.
     if pre and not re.fullmatch(r'(?:某账号|账号|用户)?已登录[，,。\s]*|在首页|已在首页|已登录，在首页',pre):return None,'前置条件需转换为可验证的 requires 断言或准备测试数据'
     linear=compile_linear(case['steps'],case['expected'])
-    if linear:return validate_plan(linear),''
+    if linear:return local_plan(linear)
     text=re.sub(r'【\d+】','',case['steps']).strip().rstrip('。')
     match=re.fullmatch(r'(?:在首页)?点击[“"【]?(首页|门店|消息|我的)[”"】]?(?:tab(?:键|页)?|Tab|入口|按钮)?(?:[，,]?进入(?:对应)?页面)?',text)
     if match:
@@ -441,16 +459,107 @@ def check_staff_agreement(explorer,nodes,observe):
             raise AssertionError('协议勾选后未读到已选中状态')
 
 
-def assert_staff_machine_info(source,seconds,stopped,sleep):
-    target={'staff-machine-progress','staff-machine-image','staff-machine-number','staff-machine-model',
+def input_matches(node, expected):
+    # Android EditText exposes text, iOS generally exposes value. A missing
+    # attribute must never act as a second, empty candidate.
+    actual=node.get('input_text',node.get('value') or node.get('label',''))
+    if node.get('hint') and actual==node['hint'] and not node.get('value'):
+        return expected==''
+    return actual==expected
+
+
+def store_row(nodes, name):
+    # A Flutter list can put several text children under one clickable
+    # container. Aim at the exact name, never the container midpoint.
+    matches=[n for n in nodes if not n['editable'] and
+             name in [line.strip() for line in n['label'].splitlines()]]
+    leaves=[n for n in matches if not any(m['path'].startswith(n['path']+'/') for m in matches)]
+    if len(leaves)!=1:
+        raise CaseEntryMissing('门店名称未唯一匹配，未点击：'+name)
+    leaf=leaves[0]
+    if len(re.findall(r'(?m)^\s*S[0-9]{5,}\s*$',leaf['label']))>1:
+        raise CaseEntryMissing('门店控件包含多张卡片，未点击：'+name)
+    if not any(n['clickable'] and (n is leaf or leaf['path'].startswith(n['path']+'/')) for n in nodes):
+        raise CaseEntryMissing('未找到门店可点击区域：'+name)
+    if not leaf.get('bounds') and not leaf['clickable']:
+        raise CaseEntryMissing('门店名称缺少点击位置：'+name)
+    return leaf
+
+
+def locate_store(explorer,nodes,name,observe,sleep,stopped):
+    hints={'请输入门店名称','请输入门店名','搜索门店','please enter the store name','請輸入門店名稱'}
+    fields=[n for n in nodes if n['editable'] and not n['secure'] and n.get('bounds')
+            and any(v.strip().lower() in hints for v in (n['label'],n['hint']))]
+    if len(fields)>1:raise CaseEntryMissing('门店搜索框未唯一匹配')
+    if fields and not input_matches(fields[0],name):
+        explorer.type(None,name,fields[0])
+        login_flow.dismiss_keyboard(explorer)
+        sleep(.4)
+        for attempt in range(3):
+            if stopped():raise CaseBlocked('用户停止')
+            _,nodes=observe()
+            try:return store_row(nodes,name)
+            except CaseEntryMissing:
+                if attempt==2:raise
+                sleep(.4)
+    return store_row(nodes,name)
+
+
+def store_opened(nodes,name):
+    ids={n['id'] for n in nodes}
+    return ('stores-tab' not in ids and
+            any(i.startswith('home-') or i in ('robots-tab','current-task-tab') for i in ids)
+            and any(not n['editable'] and n['label'].strip()==name for n in nodes))
+
+
+def nickname_messages(nodes):
+    from collections import Counter
+    return Counter(n['label'] for n in nodes if not n['editable'] and
+                   re.search(r'昵称(?:为必填项|必填|不能为空|不可为空)|请(?:先)?输入昵称',n['label']))
+
+
+def assert_staff_nickname_required(source,seconds,stopped,sleep,before):
+    deadline=time.monotonic()+seconds
+    prompted=False
+    while not stopped() and time.monotonic()<deadline:
+        nodes=automation.parse_ui(source())
+        ids={n['id'] for n in nodes}
+        if any(i.startswith('staff-machine-') for i in ids):
+            raise AssertionError('空昵称进入了机器信息页')
+        prompted=prompted or bool(nickname_messages(nodes)-before)
+        if prompted and {'staff-login-nickname','staff-login-next'}<=ids:return
+        sleep(.2)
+    if stopped():raise CaseBlocked('用户停止')
+    raise AssertionError('未同时确认昵称必填提示和店员登录页')
+
+
+def assert_staff_machine_info(source,seconds,stopped,sleep,scroll=None,expected_number=None):
+    target={'staff-machine-image','staff-machine-number','staff-machine-model',
             'staff-machine-store','staff-machine-address','staff-machine-status'}
     deadline=time.monotonic()+seconds
+    seen=set()
+    scrolled=False
     while not stopped() and time.monotonic()<deadline:
-        ids={n['id'] for n in automation.parse_ui(source())}
-        if target<=ids:return
+        nodes=automation.parse_ui(source(),include_disabled=True)
+        ids={n['id'] for n in nodes}
+        if ids & target:
+            if expected_number and any(n['label'].strip()==expected_number and not n['editable'] for n in nodes):
+                ids.add('staff-machine-number')
+            # Some Flutter builds merge the address title and value.
+            if any(re.fullmatch(r'(?:门店地址|門店地址|Store Address)[:：\n]\s*[^—\s].*',n['label'].strip(),re.I)
+                   for n in nodes if not n['editable']):
+                ids.add('staff-machine-address')
+            seen.update(ids & target)
+            if target<=seen:return
+            if scroll and not scrolled and len(seen)>=2 and time.monotonic()>=deadline-seconds+min(2,seconds/2):
+                scroll()
+                scrolled=True
+        elif ids and not any(i.startswith('staff-machine-') for i in ids):
+            seen.clear()
         sleep(.4)
     if stopped():raise CaseBlocked('用户停止')
-    raise CaseBlocked('点击下一步后未读到完整的店员机器信息页字段')
+    if not seen:raise CaseBlocked('点击下一步后未确认进入店员机器信息页')
+    raise CaseBlocked('店员机器信息页未读到字段：'+'、'.join(sorted(target-seen)))
 
 
 def api_note(event):
@@ -461,6 +570,31 @@ def api_note(event):
     if event.get('code') is not None:parts.append('业务码 '+str(event['code']))
     if event.get('error'):parts.append('网络错误 '+str(event['error']))
     return '（'+('，'.join(parts)+'）')
+
+def needs_password_setup(case, steps):
+    """Only repair a reversed setup pair when password mode is explicitly required."""
+    plan=case['plan']
+    if plan.get('start_state')!='login' or plan.get('requires') or len(steps)<2:
+        return False
+    condition=case.get('precondition') or ''
+    return (re.search(r'已输入[^，。\n]*账号.{0,12}当前为密码登录',condition) is not None
+            and steps[0]=={'action':'assert','by':'id','value':'login-password'}
+            and steps[1]=={'action':'input_local','by':'id','value':'login-account','text':'account'})
+
+
+
+
+
+def login_mode_switch(nodes,target):
+    """Only toggle a uniquely identified login form in the opposite mode."""
+    ids=[n['id'] for n in nodes]
+    other=next(key for key in LOGIN_MODES if key!=target)
+    if target in ids or any(ids.count(key)!=1 for key in (other,'login-account','login-switch-mode')):
+        return None
+    button=next(n for n in nodes if n['id']=='login-switch-mode')
+    if button['enabled'] and button['clickable']:
+        return button
+
 
 def find_node(nodes,step,aliases=None,adapter=None,first_match=False):
     value=step['value'];by=step.get('by','label')
@@ -516,6 +650,24 @@ def find_node(nodes,step,aliases=None,adapter=None,first_match=False):
         matches=selected
     return choose(matches)
 
+def prepare_case_start(prepare, state, account, previous, restart):
+    """Retry only a failed login-page setup after a verified registration page."""
+    from devicecheck.auth.auth_case_setup import LoginPageRecoveryBlocked
+    args=(state,account) if account else (state,)
+    try:
+        prepare(*args)
+    except LoginPageRecoveryBlocked:
+        steps=previous.get('steps',[])
+        if not (restart and state=='login' and previous.get('result')=='pass' and steps
+                and steps[-1].get('action')=='assert_registration_info'
+                and steps[-1].get('status')=='pass'):
+            raise
+        restart()
+        invalidate=getattr(prepare,'invalidate',None)
+        if callable(invalidate):invalidate()
+        prepare(*args)
+
+
 def run(explorer,book,options,log,capture,progress,stopped,sleep):
     sentinel=object();previous=getattr(explorer,'excel_observation_mode',sentinel)
     try:return _run(explorer,book,options,log,capture,progress,stopped,sleep)
@@ -557,7 +709,8 @@ def _run(explorer,book,options,log,capture,progress,stopped,sleep):
         return bool(re.search(r'拒绝|不允许|禁止|不开启|关闭权限|deny|don.t allow',text,re.I))
     denial={'explicit':False,'observe_location':False};auth={'active':False}
     def read_settled(h5_snapshot=None, *, reason='case_navigation', readonly=False,
-                     defer_h5=False, previous_signature=None, snapshot_signature=None):
+                     defer_h5=False, previous_signature=None, snapshot_signature=None, native_target=None):
+        target_token=runtime_metrics.native_step_target.set(native_target)
         token=runtime_metrics.settled_source_reason.set(reason)
         readonly_token=runtime_metrics.settled_source_readonly.set(readonly)
         signature_token=runtime_metrics.settled_source_previous_signature.set(previous_signature)
@@ -570,14 +723,16 @@ def _run(explorer,book,options,log,capture,progress,stopped,sleep):
             runtime_metrics.settled_source_previous_signature.reset(signature_token)
             runtime_metrics.settled_source_readonly.reset(readonly_token)
             runtime_metrics.settled_source_reason.reset(token)
+            runtime_metrics.native_step_target.reset(target_token)
 
     login_page_blocked=False
     def stable_source(allow_web_dialog=False,h5_snapshot=None,*,reason='case_navigation',
                       readonly=False,defer_h5=False,previous_signature=None,snapshot_signature=None,
-                      allow_store_picker=False):
+                      allow_store_picker=False,native_target=None):
         nonlocal login_page_blocked
         source=read_settled(h5_snapshot,reason=reason,readonly=readonly,defer_h5=defer_h5,
-                            previous_signature=previous_signature,snapshot_signature=snapshot_signature);popup_taps={}
+                            previous_signature=previous_signature,snapshot_signature=snapshot_signature,
+                            native_target=native_target);popup_taps={}
         for _ in range(4):
             nodes=automation.parse_ui(source)
             if denial['observe_location'] and popup_handler.location_permission_prompt(nodes):
@@ -637,7 +792,7 @@ def _run(explorer,book,options,log,capture,progress,stopped,sleep):
         search_store=next((step.get('text') for step in plan_steps if step['action']=='web_input'
                            and step.get('value')==excel_policy.SEARCH_FIELD
                            and step.get('text') not in (None,'','${storefront_store}')),None)
-        named_store=re.search(r'(?:测试门店|目标门店|门店)\s*[：:]\s*([^\n；;，。]+)',case['test_data'])
+        named_store=re.search(r'(?:测试门店|目标门店|门店)[ \t]*[：:=＝][ \t]*([^\n；;，。]+)',case['test_data'])
         scoped_search=search_store and any(step['action']=='web_tap' and step.get('by')=='xpath'
                                           and 'store-address-page__card' in step['value']
                                           and automation.xpath_literal(search_store) in step['value']
@@ -647,8 +802,21 @@ def _run(explorer,book,options,log,capture,progress,stopped,sleep):
 
     def select_login_store(case, plan_steps, nodes):
         if stopped():raise CaseBlocked('用户停止')
-        if not enter_login_store(explorer,nodes,login_store_options(case,plan_steps)):
+        login=login_store_name(case['test_data'])
+        targets={login} if login else address_case_execution.test_stores(case['test_data'])
+        if len(targets)>1:raise CaseBlocked('测试门店不唯一，请核对测试数据')
+        options=login_store_options(case,plan_steps)
+        if targets:options=(next(iter(targets)),options[1])
+        if not enter_login_store(explorer,nodes,options,strict=bool(targets)):
             raise CaseEnvironmentBlocked('登录门店选择页未找到可进入的门店')
+
+    def restart_after_registration():
+        if stopped() or time.monotonic()>=budget_deadline or back_saves():raise CaseBlocked('已停止、超时或当前页面可能保存数据，未重开 App')
+        log('注册信息页未能返回登录页，重开 App 一次，仅重试登录页准备。')
+        runtime_metrics.emit('app_reopen',reason='registration_login_recovery')
+        reopen()
+        explorer._webview_context_cache=None
+        if stopped():raise CaseBlocked('用户停止')
 
     def wait_for_reopened_app(entry_tab, handle_store_picker):
         deadline=min(budget_deadline,time.monotonic()+12)
@@ -850,7 +1018,7 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
         if module_accounts:result['module']=case['module']
         result['verification_level']='ui_and_api' if case.get('plan') and any(s['action'] in ('save','dispatch','web_save') for s in case['plan']['steps']) else 'ui'
         result['evidence_policy']=options.get('evidence_policy','screenshots')
-        if stopped():result.update(status='已停止',reason='用户停止，未完成用例')
+        if stopped():result.update(result='skip',status='已停止',reason='用户停止，未执行用例')
         elif getattr(explorer,'webview_context_failure',None):
             result.update(result='blocked',status='未执行',reason=explorer.webview_context_failure)
         elif time.monotonic()>=budget_deadline:result.update(status='未执行',reason='达到用例批次时间上限')
@@ -866,6 +1034,16 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
             denial['observe_location']=any(s['action']=='assert_location_prompt' for s in case['plan']['steps'])
             if getattr(explorer,'http_probe',None):explorer.http_probe.last_event=None
             plan_steps=case['plan']['requires']+case['plan']['steps']
+            store_name=''
+            if (len(plan_steps)>=3 and plan_steps[0].get('value')=='stores-tab'
+                    and [s['action'] for s in plan_steps[:3]]==['tap','tap','assert']
+                    and all(s.get('by')=='label' for s in plan_steps[1:3])
+                    and plan_steps[1]['value']==plan_steps[2]['value']):
+                store_name=plan_steps[1]['value']
+            prepare_password=needs_password_setup(case,plan_steps)
+            if prepare_password:
+                plan_steps[0],plan_steps[1]=plan_steps[1],plan_steps[0]
+                log('登录前置条件要求已输入账号并处于密码登录，先填写本机账号，再检查密码框')
             selected_store=next((s.get('text') for s in plan_steps if s['action']=='web_input'
                                  and s.get('value')==excel_policy.SEARCH_FIELD),'')
             diagnostics=getattr(explorer,'diagnostics_monitor',None)
@@ -891,6 +1069,8 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
             try:
                 if cached_entry:
                     raise CaseEnvironmentBlocked('同一账号和会话已检查此入口：'+unavailable_entries[entry])
+                if store_name and ('{{' in store_name or not store_name.strip()):
+                    raise CaseEnvironmentBlocked('请先配置测试门店')
                 robot_test_number=None
                 robot_actions={s['action'] for s in plan_steps} & {
                     'input_robot_test_number','wait_robot_number'}
@@ -898,7 +1078,7 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                     from devicecheck.cases import parsed_cases
                     robot_test_number=parsed_cases.robot_test_number(case)
                     if not robot_test_number and 'input_robot_test_number' in robot_actions:
-                        raise CaseBlocked('请在测试数据中填写唯一的机器人生产编号')
+                        raise CaseEnvironmentBlocked('请在测试数据中填写唯一的机器人生产编号')
                     if robot_test_number:
                         explorer.secrets=list(dict.fromkeys([*explorer.secrets,robot_test_number]))
                 login_terminal=getattr(explorer,'login_recovery_terminal',None)
@@ -918,12 +1098,16 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                 if any(s.get('by')=='target' for s in plan_steps) and not getattr(explorer,'adapter',None):raise CaseBlocked('此用例使用逻辑目标，请先选择定位适配包')
                 if callable(prepare) and (not defer_account or account_retry):
                     previous_store_options=getattr(explorer,'login_store_options',())
-                    login_store=re.search(r'登录门店\s*[：:]\s*([^\n；;，。]+)',case['test_data'])
-                    explorer.login_store_options=(login_store[1].strip(),'') if login_store else ()
+                    previous_required=getattr(explorer,'required_login_store','')
+                    login_store=login_store_name(case['test_data'])
+                    explorer.required_login_store=login_store
+                    explorer.login_store_options=(login_store,'') if login_store else ()
                     try:
                         account=case.get('login_account')
-                        if account:prepare(case['plan'].get('start_state','home'),account)
-                        else:prepare(case['plan'].get('start_state','home'))
+                        restart=(restart_after_registration if getattr(explorer,'platform',None)=='Android'
+                                 and not options.get('start_from_current') else None)
+                        prepare_case_start(prepare,case['plan'].get('start_state','home'),account,
+                                           results[-1] if results else {},restart)
                         bound_account_confirmed=(bool(account) and callable(confirms_account)
                                                  and confirms_account(account) is True)
                     except automation.LoginBlocked as error:
@@ -932,8 +1116,13 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                         login_page_blocked=bool(module_accounts) and not login_already_reported
                         raise CaseEnvironmentBlocked(str(error)) from error
                     finally:
+                        explorer.required_login_store=previous_required
                         explorer.login_store_options=previous_store_options
                 if any(s['action']=='workflow_case' for s in case['plan']['steps']):raise CaseBlocked('该用例需要登录与语言专用回归执行器')
+                if isinstance(explorer,automation.Explorer):
+                    for item in plan_steps:
+                        if item['action']=='input_local' and not getattr(explorer,'test_credentials',{}).get(item['text']):
+                            raise CaseEnvironmentBlocked('本机测试账号或密码未配置')
                 list_steps=[]
                 if auth['active']:
                     stable_source()
@@ -1001,7 +1190,10 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                     h5_snapshot_page=None
                     eligible_for_group=groupable_h5_step(step,case.get('address_scenario'))
                     reuse_context=(getattr(explorer,'platform',None)=='Android' and eligible_for_group)
-                    if not reuse_context:explorer._webview_context_cache=None
+                    # A read-only native assertion does not change the WebView.
+                    # Keep the session-scoped context for diagnostics, never for navigation.
+                    if not reuse_context and action not in ('assert','assert_enabled','assert_selected','assert_count','assert_absent'):
+                        explorer._webview_context_cache=None
                     try:
                         if storefront_store:
                             if step.get('text')=='${storefront_store}':
@@ -1028,8 +1220,12 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                             stage=advance_registration_machine(explorer,step.get('seconds',25),stopped,sleep)
                             result['steps'].append({'number':number,'action':action,'status':'pass','registration_stage':stage})
                             continue
+                        if action=='assert_staff_nickname_required':
+                            assert_staff_nickname_required(explorer.source,step.get('seconds',4),stopped,sleep,nickname_messages(nodes))
+                            result['steps'].append({'number':number,'action':action,'status':'pass'})
+                            continue
                         if action=='assert_staff_machine_info':
-                            assert_staff_machine_info(explorer.source,step.get('seconds',20),stopped,sleep)
+                            assert_staff_machine_info(explorer.source,step.get('seconds',20),stopped,sleep,explorer.scroll,robot_test_number)
                             result['steps'].append({'number':number,'action':action,'status':'pass'})
                             continue
                         if action=='wait_robot_number':
@@ -1058,12 +1254,29 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                                     or popup_handler.close_target(current_nodes)[0]
                                     or popup_handler.permission_target(current_nodes,denial['explicit'])[0]):
                                 cached_page=None
+                        if prepare_password and number==2:
+                            cached_page=None
+                            explorer._account_focus_settled=False
+                            try:
+                                login_flow.ensure_password(explorer)
+                            except automation.LoginBlocked as error:
+                                raise CaseEnvironmentBlocked('未能准备密码登录前置条件：'+str(error)) from error
+                        native_target=None
+                        if (step.get('by')=='id' and step.get('value') and not observing
+                                and (action in ('assert','tap') or
+                                     action=='input_local' and step['value']=='login-account')):
+                            native_target=(step['value'],auth['active'],action)
+                        if (native_target is None and not observing and action in
+                                ('assert','assert_input','assert_enabled','assert_count','assert_selected','tap','clear','input')):
+                            native_target=('',False,'native_checkpoint')
                         if grouped_web is None and not reuse_h5_snapshot and cached_page is None:
                             h5_step=action in hybrid_webview.WEB_ACTIONS
                             defer_h5=(h5_step and explorer.platform=='Android'
                                       and options.get('evidence_policy')=='assertions' and not auth['active'])
+                            if defer_h5 or (action=='assert_location_prompt' and explorer.platform=='Android'):
+                                native_target=('',False,'web_checkpoint')
                             source,nodes=stable_source(allow_web_dialog=action in hybrid_webview.WEB_ACTIONS,
-                                                       reason='before_step',
+                                                       reason='before_step',native_target=native_target,
                                                        readonly=defer_h5 and action in H5_READ_ONLY_STEPS,
                                                        defer_h5=defer_h5)
                         if action=='check_staff_agreement':
@@ -1192,7 +1405,7 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                                 snapshot_signature=automation.signature(nodes)
                             if action=='web_select_storefront_store':
                                 storefront_store=evidence
-                                log('本轮随机选中无门头照的门店：'+automation.redact(evidence['store'],explorer.secrets))
+                                log(('按测试数据选中门店：' if step.get('target_store') else '本轮随机选中无门头照的门店：')+automation.redact(evidence['store'],explorer.secrets))
                             if (operation.get('restore_storefront_search') and step.get('text') and
                                     evidence.get('matched') is True and not evidence.get('input_unchanged')):
                                 storefront_researched=True
@@ -1236,7 +1449,13 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                                 if action=='web_tap':explorer._webview_context_cache=None
                                 web_group.close()
                                 grouped_web=grouped_page=None
+                                # The following permission check samples diagnostics itself.
+                                # Avoid opening ChromeDriver twice across that boundary.
+                                defer_location=(observe_call and explorer.platform=='Android'
+                                                and options.get('evidence_policy')=='assertions'
+                                                and action=='web_tap' and h5_snapshot is None)
                                 source,nodes=stable_source(allow_web_dialog=True,h5_snapshot=h5_snapshot,
+                                                           defer_h5=defer_location,
                                                            reason='after_h5_step',
                                                            readonly=readonly_tail and isinstance(snapshot_page,str) and bool(snapshot_page),
                                                            previous_signature=verified_signature,
@@ -1292,9 +1511,52 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                         opens_login_settings=(auth['active'] and measure_native
                                               and action=='tap' and step.get('value')=='login-settings')
                         lookup_started=time.monotonic() if measure_native else None
-                        node=find_node(nodes,step,getattr(explorer,'control_aliases',{}),getattr(explorer,'adapter',None),first_match=observing) if 'value' in step else None
-                        if node is None and (action=='tap' or entry and step.get('value')==entry[0]):
-                            source,nodes=stable_source(reason='native_locator_retry')
+                        if store_name and number==2 and explorer.platform=='Android':
+                            node=locate_store(explorer,nodes,store_name,stable_source,sleep,stopped)
+                        else:
+                            node=find_node(nodes,step,getattr(explorer,'control_aliases',{}),getattr(explorer,'adapter',None),first_match=observing) if 'value' in step else None
+                        preparing_login=(auth['active'] and not observing and number<=len(case['plan']['requires']))
+                        if (preparing_login and step==EMPTY_ACCOUNT and node and not input_matches(node,'')
+                                and node['id']=='login-account' and node['editable'] and not node['secure']
+                                and sum(n['id']=='login-account' for n in nodes)==1):
+                            log('登录前置要求账号为空，清空账号并重新检查')
+                            cached_page=None
+                            eid=explorer.find({'by':'xpath','value':node['path']})
+                            explorer.call('POST',explorer.base+'/element/'+eid+'/clear',{})
+                            source,nodes=stable_source()
+                            accounts=[n for n in nodes if n['id']=='login-account' and n['editable'] and not n['secure']]
+                            if len(accounts)!=1 or not input_matches(accounts[0],''):
+                                raise AssertionError('清空后未能确认登录账号为空')
+                            node=accounts[0]
+                        if (node is None and preparing_login
+                                and action=='assert'
+                                and step.get('by')=='id' and step.get('value') in LOGIN_MODES):
+                            target=step['value']
+                            button=login_mode_switch(nodes,target)
+                            if button:
+                                mode=LOGIN_MODES[target]
+                                log(f'登录前置条件不符，尝试切换为{mode}')
+                                cached_page=None
+                                explorer.tap(button)
+                                source,nodes=stable_source(native_target=(target,True,'expect_new'))
+                                node=find_node(nodes,step,getattr(explorer,'control_aliases',{}),getattr(explorer,'adapter',None))
+                                if node is None or any(n['id'] in LOGIN_MODES and n['id']!=target for n in nodes):
+                                    raise AssertionError(f'已尝试切换为{mode}，未能确认目标登录方式')
+                                log(f'已重新读取页面并确认{mode}')
+                        retry_switch=(node is None and auth['active'] and getattr(explorer,'platform',None)=='Android'
+                                      and action in ('assert','tap') and step.get('by')=='id'
+                                      and step.get('value')=='login-switch-mode')
+                        if retry_switch:
+                            log('未找到登录方式切换按钮，尝试收起键盘后重新查找 login-switch-mode')
+                            hidden=False
+                            if isinstance(explorer,automation.Explorer) and getattr(explorer,'device_id',''):
+                                from devicecheck.devices.android_visual import AndroidVisual
+                                try:hidden=AndroidVisual(explorer).hide_keyboard_if_visible()
+                                except (RuntimeError,ValueError):
+                                    if stopped():raise
+                            if not hidden:login_flow.dismiss_keyboard(explorer)
+                        if node is None and (retry_switch or action=='tap' or entry and step.get('value')==entry[0]):
+                            source,nodes=stable_source(reason='native_locator_retry',native_target=native_target if retry_switch else None)
                             node=find_node(nodes,step,getattr(explorer,'control_aliases',{}),getattr(explorer,'adapter',None),first_match=observing)
                             if node is None:
                                 ids=', '.join(dict.fromkeys(n['id'] for n in nodes if n['id'] and
@@ -1302,7 +1564,10 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                                 log('原生控件刷新后仍未找到：'+automation.redact(step['value'],explorer.secrets)+
                                     '；当前页面控件 ID：'+automation.redact(ids,explorer.secrets))
                                 if entry and step['value']==entry[0]:
-                                    raise CaseEntryMissing('当前页面缺少业务入口：'+entry[0])
+                                    detail='当前页面缺少业务入口：'+entry[0]
+                                    if entry[0]=='mine-deployment-settings':
+                                        detail+='，请核对账号角色、呼叫权限和当前场景'
+                                    raise CaseEntryMissing(detail)
                         located=time.monotonic() if measure_native else None
                         if action=='assert_enabled':
                             found=[n for n in nodes if find_node([n],step,getattr(explorer,'control_aliases',{}))]
@@ -1310,6 +1575,13 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                             if found[0]['enabled']!=step['enabled']:raise AssertionError('控件启用状态不符：'+step['value'])
                         if action in ('assert','assert_selected') and node is None:
                             reason='未找到预期控件/状态：'+step['value']
+                            if auth['active'] and step['value']=='login-password':
+                                if any(n['id']=='login-verification-code' for n in nodes) or login_flow.matching(nodes,login_flow.PASSWORD):
+                                    reason='当前为验证码登录，预期为密码登录；'+reason
+                                    if prepare_password and '全院' in case['precondition']:
+                                        reason+='；请核对本机账号是否为全院账号及切换限制'
+                                elif login_flow.password_field(nodes):
+                                    reason='已识别密码输入框，但控件 ID 未匹配 login-password'
                             if account and action=='assert' and replayable_entry_step({**step,'action':'tap'}):
                                 raise CaseEntryMissing(reason)
                             raise AssertionError(reason)
@@ -1323,7 +1595,7 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                             if reader.read()!=step['value']:raise AssertionError('未进入预期路由：'+step['value'])
                         if action=='assert_input':
                             if not node or node['secure']:raise CaseBlocked('未定位到可验证的普通输入框')
-                            if step['text'] not in (node['label'],node.get('value','')):raise AssertionError('输入框实际内容与测试值不一致')
+                            if not input_matches(node,step['text']):raise AssertionError('输入框实际内容与测试值不一致')
                         api_result=None
                         if action in ('tap','input','clear','input_local','input_secret','save','dispatch'):
                             if node is None:
@@ -1366,8 +1638,14 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                                 if action=='input_local' and not text:raise CaseBlocked('本机测试账号或密码未配置')
                                 if action in ('input_local','input_secret') and text:
                                     explorer.secrets=list(dict.fromkeys(list(explorer.secrets)+[text]))
-                                eid=explorer.find({'by':'xpath','value':node['path']})
-                                if action=='clear':explorer.call('POST',explorer.base+'/element/'+eid+'/clear',{})
+                                # Android type() focuses by bounds and resolves the element again
+                                # after focus. Clear and coordinate-free inputs still need an ID.
+                                focus_first=((action!='clear' or step.get('value')=='staff-login-nickname' and node['editable']) and isinstance(explorer,automation.Explorer)
+                                             and explorer.platform=='Android' and node.get('bounds'))
+                                eid=None if focus_first else explorer.find({'by':'xpath','value':node['path']})
+                                if action=='clear' and focus_first:
+                                    explorer.type(None,'',node)
+                                elif action=='clear':explorer.call('POST',explorer.base+'/element/'+eid+'/clear',{})
                                 else:explorer.type(eid,text,node)
                             if measure_native and action not in ('save','dispatch'):
                                 native_id_timing=runtime_metrics.id_action([step['value']],action,lookup_started,located)
@@ -1381,7 +1659,7 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                         elif action=='wait':sleep(float(step.get('seconds',1)))
                         checks_registration=(action=='tap' and step.get('value') in ('register-robot-next','staff-login-next')
                                              and number<len(plan_steps)
-                                             and plan_steps[number]['action'] in ('assert_registration_info','assert_staff_machine_info'))
+                                             and plan_steps[number]['action'] in ('assert_registration_info','assert_staff_machine_info','assert_staff_nickname_required'))
                         if opens_login_settings:
                             source=login_flow.wait_login_settings(explorer,sleep)
                             nodes=automation.parse_ui(source)
@@ -1390,7 +1668,45 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                             or action not in ('assert','assert_absent','assert_selected',
                                               'assert_enabled','assert_count','assert_input','assert_route')
                         ):
-                            source,nodes=stable_source()
+                            # A newly visible login field confirms a mode transition.
+                            # The next assertion still checks a fresh tree independently.
+                            expected=None
+                            if (auth['active'] and action=='tap' and step.get('by')=='id'
+                                    and step.get('value')=='login-switch-mode' and number<len(plan_steps)):
+                                following=plan_steps[number]
+                                key=following.get('value','')
+                                if (following['action']=='assert' and following.get('by')=='id'
+                                        and key in ('login-password','login-verification-code')
+                                        and not any(n['id']==key for n in nodes)):
+                                    expected=(key,True,'expect_new')
+                            elif (action=='tap' and not observing
+                                  and getattr(explorer,'platform',None)=='Android'
+                                  and number<len(plan_steps) and not any(
+                                      n['secure'] or 'WebView' in n['kind'] for n in nodes)):
+                                following=plan_steps[number]
+                                key=following.get('value')
+                                locator=following.get('by','label')
+                                if (locator in ('id','label') and key
+                                        and following['action'] in ('tap','assert')
+                                        and not any(n[locator]==key for n in nodes)):
+                                    prefix='next_label_' if locator=='label' else 'next_'
+                                    expected=(key,auth['active'],prefix+following['action'])
+                                elif following['action'] in hybrid_webview.WEB_ACTIONS and not auth['active']:
+                                    expected=('',False,'next_web')
+                            next_action=plan_steps[number]['action'] if number<len(plan_steps) else None
+                            defer_location=(getattr(explorer,'platform',None)=='Android' and not auth['active']
+                                            and action=='tap' and step.get('value')=='store-address-manage'
+                                            and next_action=='assert_location_prompt'
+                                            and options.get('evidence_policy')=='assertions')
+                            source,nodes=stable_source(native_target=expected,defer_h5=defer_location)
+                        if store_name and number==2 and explorer.platform=='Android':
+                            for _ in range(2):
+                                if any(n['id']=='robots-tab' for n in nodes):break
+                                if stopped() or store_opened(nodes,store_name):break
+                                sleep(.3)
+                                source,nodes=stable_source()
+                            if not store_opened(nodes,store_name):
+                                raise AssertionError('门店点击后未确认目标详情页：'+store_name+'，停止后续操作')
                         name='case-'+str(case['row'])+'-'+str(len(results))+'-step-'+str(number)
                         login_capture=getattr(explorer,'capture_login_page',None)
                         if auth['active'] and action=='screenshot':

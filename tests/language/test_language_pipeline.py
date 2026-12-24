@@ -92,3 +92,41 @@ class LanguagePipelineTests(unittest.TestCase):
             finally:release.set()
             self.wait(lambda:pipeline.snapshot(result['id'])['status']=='done')
         self.assertEqual(calls,['01_中文简体','02_English'])
+
+    def test_stop_cannot_overwrite_completion(self):
+        identifier='a'*32
+        pipeline.TASKS[identifier]={'status':'running','groups':[]}
+        class CompleteOnSignal:
+            def set(self):
+                pipeline.update(identifier,status='stopped')
+                pipeline.CONTROLS.pop(identifier)
+        pipeline.CONTROLS[identifier]=(CompleteOnSignal(),threading.Condition())
+        pipeline.stop(identifier)
+        self.assertFalse(pipeline.active())
+        with self.assertRaises(ValueError):
+            pipeline.stop(identifier)
+        path=self.root/'.runtime/language-pipelines'/(identifier+'.json')
+        self.assertEqual(json.loads(path.read_text())['status'],'stopped')
+
+    def test_history_failure_keeps_last_snapshot_and_releases_queue(self):
+        identifier='b'*32
+        pipeline.TASKS[identifier]={'status':'running','groups':[]}
+        pipeline.update(identifier)
+        path=self.root/'.runtime/language-pipelines'/(identifier+'.json')
+        with patch.object(Path,'replace',side_effect=OSError):
+            pipeline.update(identifier,status='failed')
+        self.assertFalse(pipeline.active())
+        self.assertIn('history_error',pipeline.snapshot(identifier))
+        self.assertEqual(json.loads(path.read_text())['status'],'running')
+        self.assertFalse(list(path.parent.glob('*.tmp')))
+        pipeline.update(identifier)
+        self.assertEqual(json.loads(path.read_text()),pipeline.snapshot(identifier))
+
+    def test_worker_start_failure_releases_reservation(self):
+        with patch.object(pipeline.excel_ai,'read_selected',return_value=(self.book,self.book['cases'])), \
+             patch.object(pipeline.codebuddy_bridge,'status',return_value={'busy':False}), \
+             patch.object(threading.Thread,'start',side_effect=RuntimeError('launch')):
+            with self.assertRaisesRegex(RuntimeError,'launch'):
+                pipeline.start(copy.deepcopy(self.cfg),object())
+        self.assertFalse(pipeline.active())
+        self.assertFalse(pipeline.CONTROLS)

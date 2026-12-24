@@ -50,14 +50,33 @@ def open_login_by_logout(explorer, sleep):
     backed_from=set()
     previous=None
     repeats=0
-    for _ in range(12):
+    reopened=False
+    for attempt in range(12):
         if explorer.stopped():raise automation.LoginBlocked('登录前流程已停止')
-        nodes=[n for n in automation.parse_ui(recovery_source(explorer))
-               if not n['package'] or n['package']==package]
+        tree=automation.parse_ui(recovery_source(explorer))
+        if explorer.stopped():raise automation.LoginBlocked('登录前流程已停止')
+        nodes=[n for n in tree if not n['package'] or n['package']==package]
+        # A settled read already waited through the login recovery window.
+        # Only reopen an anonymous app surface before any logout action.
+        if (attempt==0 and getattr(explorer,'platform',None)=='Android' and package
+                and any(n['package']==package for n in nodes)
+                and not any(n['id'] or n['label'].strip() or n['editable'] or n['secure']
+                            or n['scrollable'] or 'WebView' in n['kind']
+                            or 'ProgressBar' in n['kind'] for n in nodes)
+                and not popup_handler.modal_present(tree)
+                and not popup_handler.permission_target(tree,False)[0]):
+            explorer.log('登录准备未识别到应用控件，保留数据重开 App 一次，再检查登录页和退出入口。')
+            runtime_metrics.emit('app_reopen',reason='login_empty_controls')
+            explorer._webview_context_cache=None
+            explorer.call('POST',explorer.base+'/appium/device/terminate_app',{'appId':package})
+            if explorer.stopped():raise automation.LoginBlocked('登录前流程已停止')
+            explorer.call('POST',explorer.base+'/appium/device/activate_app',{'appId':package})
+            reopened=True
+            continue
         current=automation.signature(nodes)
         repeats=repeats+1 if current==previous else 0
         previous=current
-        if repeats>=2:break
+        if repeats>=2 or (reopened and repeats and not touched and not automation.page_ready(nodes)):break
         if login_flow.close_release_notice(explorer,nodes):
             sleep(.5);continue
         if login_flow.login_store_picker(nodes):
@@ -103,6 +122,8 @@ def open_login_by_logout(explorer, sleep):
                 'staff-login-robot-number','staff-login-next',
                 'robot-scan-instructions','login-config-country',
             }
+            if 'staff-machine-confirm' in ids and ids & {'staff-machine-image','staff-machine-model'}:
+                auth_subpage=True
             report_webview='report' in ids and any('WebView' in node['kind'] for node in nodes)
             if (auth_subpage or report_webview) and not touched and not popup_handler.modal_present(nodes):
                 page=automation.signature(nodes)
@@ -127,6 +148,7 @@ def install_app_logout(explorer, login_cfg, log, sleep, language=None, accounts=
     session_account=None
     home_prepared=False
     failed_accounts={}
+    timed_out=set()
     failed_recovery=None
 
     def recover_login_page():
@@ -183,10 +205,17 @@ def install_app_logout(explorer, login_cfg, log, sleep, language=None, accounts=
                 explorer.switch_language(language)
             session_account=target
             home_prepared=True
+            timed_out.discard(target)
         except automation.LoginBlocked as error:
             if (accounts and target and not explorer.stopped()
                     and not isinstance(error,(LoginPageRecoveryBlocked,ModuleLoginAlreadyBlocked))):
-                failed_accounts[target]=automation.redact(error,explorer.secrets)
+                if isinstance(error,automation.LoginConfirmationTimeout) and target not in timed_out:
+                    timed_out.add(target)
+                    session_account=None
+                    home_prepared=False
+                    log('登录结果超时，下条同账号用例将重新确认登录起点并重试一次。')
+                else:
+                    failed_accounts[target]=automation.redact(error,explorer.secrets)
             raise
         finally:
             explorer.auth_case_active=False

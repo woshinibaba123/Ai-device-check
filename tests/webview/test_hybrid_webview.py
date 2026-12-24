@@ -70,6 +70,71 @@ process.stdout.write(JSON.stringify([selected.count,selected.element.index,other
         self.assertEqual(web.js.call_args.args[1],['问题门店'])
         self.assertTrue(web.js.call_args.kwargs['read_only'])
 
+    def test_storefront_explicit_store_never_picks_a_random_candidate(self):
+        from devicecheck.stores import address_case_execution as address
+        plan={'steps':[{'action':'web_input','value':'[data-testid="store-address-search"]','text':''},
+                       {'action':'web_select_storefront_store','text':'原店'}]}
+        search,select=address.bind_test_store(plan,'测试门店=324')['steps']
+        self.assertEqual(search['text'],'324')
+        e=self.explorer()
+        e.stopped=lambda:False
+        web=hybrid_webview.WebView(e)
+        web.js=Mock(return_value={'ready':True,'candidates':[{'store':'其他店'},{'store':'324','store_id':'11'}]})
+        with patch.object(hybrid_webview.random,'choice') as choose:
+            self.assertEqual(web.perform(select)['store_id'],'11')
+            choose.assert_not_called()
+
+    def test_storefront_requires_repeated_finished_list_before_early_exit(self):
+        e=self.explorer()
+        e.stopped=lambda:False
+        web=hybrid_webview.WebView(e)
+        web.js=Mock(side_effect=[{'ready':True},{'scrolled':False},
+                                 {'finishedRows':['1']},{'finishedRows':['1','2']},
+                                 {'finishedRows':['1','2']}])
+        with patch.object(hybrid_webview.time,'sleep'),self.assertRaisesRegex(case_runner.CaseBlocked,'候选门店'):
+            web.perform({'action':'web_select_storefront_store'})
+        self.assertEqual(web.js.call_count,5)
+        self.assertEqual(web.js.call_args_list[1].args[0],hybrid_webview.SCROLL_PAGE)
+        self.assertNotIn('visitVNode',web.js.call_args.args[0])
+
+    def test_storefront_dom_completion_signals_and_loading(self):
+        import json,shutil,subprocess
+        if not shutil.which('node'):self.skipTest('Node required')
+        e=self.explorer()
+        e.stopped=lambda:False
+        web=hybrid_webview.WebView(e)
+        web.js=Mock(return_value={'candidates':[{'store':'A'}]})
+        web.perform({'action':'web_select_storefront_store'})
+        script=web.js.call_args.args[0]
+        subprocess.run(['node','-e','const scan=new Function('+json.dumps(script)+');'+"""
+const assert=require('assert');
+global.location={hash:'#/storeAddressManage'};
+global.getComputedStyle=()=>({visibility:'visible'});
+let busy=false,empty=false;
+const list={getClientRects:()=>[1],closest:()=>null,getAttribute:()=>null,
+  querySelectorAll:()=>busy?[list]:[],querySelector:q=>empty&&q.includes('store-address-empty')?list:null,
+  contains:()=>true,__vue__:{finished:false}};
+const row={...list,dataset:{storeId:'1'},closest:q=>q.includes('.van-list')?list:null,querySelector:()=>null};
+global.document={querySelector:()=>list,querySelectorAll:q=>!empty&&q.startsWith('article')?[row]:[]};
+assert(!scan('').complete);
+list.__vue__.finished=true;
+assert.deepStrictEqual(scan('').finishedRows,['1']);
+busy=true;
+assert(!scan('').complete);
+busy=false;empty=true;list.__vue__.finished=false;
+assert.deepStrictEqual(scan('').finishedRows,[]);
+"""],check=True)
+
+    def test_storefront_empty_state_requires_confirmation_without_scrolling(self):
+        e=self.explorer()
+        e.stopped=lambda:False
+        web=hybrid_webview.WebView(e)
+        web.js=Mock(return_value={'ready':True,'complete':True,'finishedRows':[]})
+        with patch.object(hybrid_webview.time,'sleep'),self.assertRaisesRegex(case_runner.CaseBlocked,'候选门店'):
+            web.perform({'action':'web_select_storefront_store'})
+        self.assertEqual(web.js.call_count,2)
+        self.assertTrue(all(call.kwargs.get('read_only') for call in web.js.call_args_list))
+
     def test_storefront_plan_requires_selection_before_using_store_data(self):
         choose={'action':'web_select_storefront_store','text':'问题门店'}
         search={'action':'web_input','by':'css','value':'input[type=search]','text':'${storefront_store}'}

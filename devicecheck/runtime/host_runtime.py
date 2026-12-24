@@ -29,7 +29,7 @@ def appium_url():return 'http://127.0.0.1:'+str(appium_port())
 
 def background_process_options():
     if sys.platform=='win32':
-        return {'creationflags':subprocess.CREATE_NO_WINDOW}
+        return {'creationflags':getattr(subprocess,'CREATE_NO_WINDOW',0x08000000)}
     return {}
 
 

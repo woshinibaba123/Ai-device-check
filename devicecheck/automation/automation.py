@@ -4,6 +4,7 @@ import hashlib
 from devicecheck.devices import stable_identifiers
 from devicecheck.automation import popup_handler
 from devicecheck.auth import login_flow
+from devicecheck.auth.errors import LoginBlocked, LoginConfirmationTimeout
 from devicecheck.language import language_tests
 import json
 import re
@@ -14,7 +15,6 @@ import xml.etree.ElementTree as ET
 ELEMENT = 'element-6066-11e4-a52e-4f735466cecf'
 DEFAULT_SKIP = 'vconsole,debug console,调试控制台,agree,consent,choose file,select file,upload,上传,上傳,选择文件,選擇檔案,download,donwload,下载,下載,删除,注销,退出登录,退出,支付,购买,下单,提交,发送,重置,恢复出厂,解绑,启动任务,开始配送,同意,允许,不同意,accept,delete,remove,pay,purchase,buy,submit,send,logout,log out,reset,unpair,start delivery,quit,disagree'
 
-class LoginBlocked(RuntimeError): pass
 
 
 def exploration_status(result):
@@ -53,6 +53,8 @@ def parse_ui(source, include_disabled=False):
         clickable = a.get('clickable')=='true' or kind in ('XCUIElementTypeButton','XCUIElementTypeCell','XCUIElementTypeLink','XCUIElementTypeSwitch','XCUIElementTypeTab')
         if visible and (include_disabled or a.get('enabled','true')!='false'):
             nodes.append({'path':path,'enabled':a.get('enabled','true')!='false','kind':kind,'label':label,'hint':a.get('hint',''),'id':stable_identifiers.native_id(a),'editable':editable,'secure':secure,'clickable':clickable,'scrollable':a.get('scrollable')=='true' or kind in ('XCUIElementTypeScrollView','XCUIElementTypeTable','XCUIElementTypeCollectionView'),'package':a.get('package',''),'bounds':a.get('bounds',''),'value':a.get('value',''),'checked':a.get('checked')=='true' or a.get('value')=='1','selected':a.get('selected')=='true' or a.get('isSelected')=='true'})
+            if editable and not secure:
+                nodes[-1]['input_text']=a.get('text',label) if 'EditText' in kind else a.get('value',label)
         counts = {}
         for child in el:
             counts[child.tag]=counts.get(child.tag,0)+1
@@ -216,10 +218,61 @@ class Explorer:
                 self.log('页面跳转：%s → %s（页面打开耗时 %.1f 秒）'%(prev[0],route,now-prev[1]))
         return source
 
+    def _native_target_ready(self, source, nodes, target):
+        """Use a fresh tree, never cached coordinates. Restrict first-hit actions to login controls."""
+        key,login,action=target
+        if action=='native_checkpoint':
+            recent=getattr(self,'_recent_native_tree',None)
+            package=getattr(self,'app_package','')
+            return bool(recent and package and time.monotonic()-recent[0]<2
+                        and any(n['package']==package for n in nodes)
+                        and not any(n['secure'] or 'WebView' in n['kind'] for n in nodes)
+                        and not popup_handler.modal_present(nodes)
+                        and not popup_handler.close_target(nodes)[0]
+                        and not popup_handler.permission_target(nodes,False)[0]
+                        and recent[1]==hashlib.sha256(source.encode() if isinstance(source,str) else source).digest())
+        if action=='web_checkpoint':
+            # The DOM operation still locates its own target. This only validates
+            # the native surface against the last completed Android observation.
+            recent=getattr(self,'_recent_native_tree',None)
+            package=getattr(self,'app_package','')
+            return bool(recent and package and time.monotonic()-recent[0]<3
+                        and any(n['package']==package and 'WebView' in n['kind'] for n in nodes)
+                        and not any(n['secure'] for n in nodes)
+                        and not popup_handler.modal_present(nodes)
+                        and not popup_handler.close_target(nodes)[0]
+                        and not popup_handler.permission_target(nodes,False)[0]
+                        and recent[1]==hashlib.sha256(source.encode() if isinstance(source,str) else source).digest())
+        locator='label' if action.startswith('next_label_') else 'id'
+        matches=[n for n in nodes if n[locator]==key]
+        if len(matches)!=1:return False
+        node=matches[0]
+        package=getattr(self,'app_package','')
+        if not package or node['package']!=package or (node['secure'] and action!='expect_new'):return False
+        if action=='tap' and not node['clickable']:return False
+        if action=='input_local' and not node['editable']:return False
+        if (any('WebView' in n['kind'] for n in nodes) or popup_handler.modal_present(nodes)
+                or popup_handler.close_target(nodes)[0] or popup_handler.permission_target(nodes,False)[0]):
+            return False
+        if action=='expect_new':
+            return login and key.startswith('login-')
+        if action.startswith('next_'):
+            return (action.endswith('_assert') or node['clickable']) and not any(
+                n['secure'] or (n['editable'] and not login) for n in nodes)
+        if (login and key in ('login-account','login-switch-mode','login-settings')
+                and any(n['package']==package and n['id']=='login-account' and n['editable']
+                        and not n['secure'] for n in nodes)):
+            return True
+        previous=getattr(self,'_recent_native_tree',None)
+        return bool(previous and time.monotonic()-previous[0]<2
+                    and previous[1]==hashlib.sha256(source.encode() if isinstance(source,str) else source).digest())
+
     @runtime_metrics.timed('settled_source')
     def settled_source(self, timeout=15):
         """Wait through transient loading states before recording or navigating."""
-        if runtime_metrics.settled_source_reason.get()=='login_recovery':
+        android=getattr(self,'platform',None)=='Android'
+        phase=runtime_metrics.settled_source_reason.get()
+        if phase=='login_recovery':
             timeout=min(timeout,3)
         reads=0
         reason='error'
@@ -232,20 +285,74 @@ class Explorer:
         try:
             deadline=time.monotonic()+timeout
             previous=None;stable=0
+            candidate=None
+            target=runtime_metrics.native_step_target.get()
+            predicted=target and target[2].startswith('next_')
+            channel='native'
+            prediction_hit=False
+            fallback=''
+            wait_ms=0
             readonly=runtime_metrics.settled_source_readonly.get()
             verified_signature=runtime_metrics.settled_source_previous_signature.get() if readonly else None
+            read_started=time.monotonic()
             source=read()
             while not self.stopped():
+                read_duration=time.monotonic()-read_started
                 nodes=parse_ui(source)
+                web=any('WebView' in n['kind'] for n in nodes)
+                account=any(n['id']=='login-account' and n['editable'] for n in nodes)
+                channel='webview' if web else 'login' if account or (target and target[1]) else 'native'
                 loading=any('ProgressBar' in n['kind'] or 'ActivityIndicator' in n['kind'] or re.fullmatch(r'loading[. …]*|加载中[. …]*',n['label'],re.I) for n in nodes)
                 interactive=page_ready(nodes)
+                if (target and not predicted and (reads==1 or target[2]=='expect_new' or phase=='native_locator_retry') and android and interactive and not loading
+                        and self._native_target_ready(source,nodes,target)):
+                    reason='native_target_ready'
+                    fallback=''
+                    return self._note_route(source)
                 current=signature(nodes)
                 stable=stable+1 if current==previous else 0
-                fast=(readonly and any('WebView' in n['kind'] for n in nodes)
+                fast=(readonly and web
                       and not any(n['secure'] for n in nodes) and not popup_handler.modal_present(nodes)
                       and not popup_handler.close_target(nodes)[0]
                       and not popup_handler.permission_target(nodes,False)[0])
                 same_verified_tree=fast and reads==1 and current==verified_signature
+                # Start a fresh stability window whenever the XML changes.
+                # Only complete snapshots from the foreground app can use it
+                # after a transition. Recovery retains its original thresholds.
+                package=getattr(self,'app_package','')
+                owned=bool(package and any(n['package']==package for n in nodes))
+                if not android or phase not in ('before_step','case_navigation','after_h5_step'):
+                    fallback='standard_phase'
+                elif loading or not interactive or startup_screen(nodes):
+                    fallback='loading_or_unready'
+                elif any(n['secure'] for n in nodes) or (
+                        not web and not account and any(n['editable'] for n in nodes)):
+                    fallback='protected_form'
+                elif popup_handler.modal_present(nodes) or popup_handler.close_target(nodes)[0] or popup_handler.permission_target(nodes,False)[0]:
+                    fallback='dialog'
+                elif package and not owned:
+                    fallback='unverified_app'
+                else:
+                    fallback=''
+                target_ready=False
+                if predicted and owned and not fallback:
+                    if target[2]=='next_web':
+                        target_ready=any(n['package']==package and 'WebView' in n['kind'] for n in nodes)
+                    else:
+                        target_ready=self._native_target_ready(source,nodes,target)
+                    if not target_ready:
+                        fallback='prediction_unconfirmed'
+                if fallback:
+                    candidate=None
+                elif candidate and candidate[0]==source:
+                    if time.monotonic()-candidate[1]>=.45:
+                        reason='identical_snapshots'
+                        prediction_hit=target_ready
+                        return self._note_route(source)
+                elif reads==1 or owned:
+                    candidate=(source,time.monotonic())
+                else:
+                    candidate=None
                 if not loading and interactive and (same_verified_tree or stable>=(1 if fast else 2)):
                     reason="verified_snapshot" if same_verified_tree else "stable"
                     return self._note_route(source)
@@ -258,16 +365,35 @@ class Explorer:
                     if loading or not interactive:self.log('页面等待超过 %.0f 秒仍未稳定，可能卡住或加载异常。'%timeout)
                     return self._note_route(source)
                 previous=current
-                self.wait_for_read(.5)
+                # Keep the full stability threshold. Only shorten the first two
+                # polls on ready screens, backing off on transitions and dialogs.
+                quick=(phase in ('before_step','login_recovery','case_start_recovery')
+                       and reads<=2 and (reads==1 or stable>0) and interactive and not loading
+                       and not popup_handler.modal_present(nodes)
+                       and not popup_handler.permission_target(nodes,False)[0])
+                delay=.2 if quick or (reads==1 and candidate) else .5
+                if candidate and owned:
+                    # Budget the next XML fetch using the last observed latency.
+                    delay=max(.1,.46-(time.monotonic()-candidate[1])-read_duration)
+                wait_ms+=delay*1000
+                self.wait_for_read(delay)
                 if self.stopped():break
+                read_started=time.monotonic()
                 source=read()
             reason="stopped"
             return self._note_route(source)
         finally:
+            if android:
+                self._recent_native_tree=((time.monotonic(),hashlib.sha256(source.encode() if isinstance(source,str) else source).digest())
+                    if reason in ('stable','identical_snapshots','native_target_ready')
+                    and phase in ('before_step','case_navigation','native_locator_retry','after_h5_step') else None)
             recorder=runtime_metrics.recorder.get()
             if recorder is not None:
                 recorder.emit('settled_source',reads=reads,exit_reason=reason,
-                              call_reason=runtime_metrics.settled_source_reason.get())
+                              call_reason=phase,channel=channel,wait_ms=round(wait_ms,1),
+                              target_kind=target[2] if target else None,
+                              prediction_hit=prediction_hit,
+                              fallback=fallback or ('stability_threshold' if reason=='stable' else ''))
 
     def find(self, selector):
         by=selector.get('by','accessibility id');value=selector.get('value','').strip()
@@ -339,15 +465,42 @@ class Explorer:
             # Set the fresh accessibility element directly. mobile: type uses
             # adb input text through an IME and can hang on Android 16.
             self.tap(node)
-            time.sleep(.5)
             login_field_id=node.get('login_field_id') or node.get('id')
+            time.sleep(.15 if login_field_id=='login-account' else .5)
             if login_field_id in ('login-account','login-password'):
                 nodes=parse_ui(self.wait_ui())
                 current=login_flow.password_field(nodes) if login_field_id=='login-password' else (
                     login_flow.identified_login_field(nodes,login_field_id,secure=False))
+                if login_field_id=='login-account' and current is None and not self.stopped():
+                    self.wait_for_read(.35)
+                    current=login_flow.identified_login_field(parse_ui(self.wait_ui()),login_field_id,secure=False)
                 if current is None:raise LoginBlocked('聚焦后未找到唯一的登录输入框，未继续填写。')
                 node=current
-            fresh=self.find({'by':'xpath','value':node['path']})
+            elif login_field_id in ('staff-login-nickname','staff-login-robot-number','register-robot-number'):
+                fields=[n for n in parse_ui(self.source()) if n['id']==login_field_id
+                        and n['editable'] and not n['secure'] and n['package']==node['package']]
+                if len(fields)!=1:raise LoginBlocked('聚焦后无法唯一确认输入框：'+login_field_id)
+                node=fields[0]
+            try:
+                fresh=self.find({'by':'xpath','value':node['path']})
+            except RuntimeError as error:
+                if self.stopped() or not login_field_id or 'no such element' not in str(error).lower():raise
+                nodes=parse_ui(self.source())
+                if login_field_id in ('login-account','login-password'):
+                    field=login_flow.identified_login_field(nodes,login_field_id,node['secure'])
+                else:
+                    fields=[n for n in nodes if n['id']==login_field_id and n['editable']
+                            and n['secure']==node['secure'] and n['package']==node['package']]
+                    field=fields[0] if len(fields)==1 else None
+                if not field or field['package']!=node['package']:
+                    raise LoginBlocked('输入框刷新后无法唯一定位，未写入') from error
+                path=field['path']
+                if field['id'] and sum(n['id']==field['id'] for n in nodes)==1:
+                    path='//*[@resource-id='+xpath_literal(field['id'])+']'
+                try:fresh=self.find({'by':'xpath','value':path})
+                except RuntimeError as retry:
+                    if 'no such element' not in str(retry).lower() or self.stopped():raise
+                    raise LoginBlocked('聚焦后输入框定位失效，刷新后仍未找到，未写入') from retry
             sent=self.call('POST',self.base+'/execute/sync',{'script':'mobile: replaceElementValue','args':[{'elementId':fresh,'text':text}]})
             if sent is False:raise LoginBlocked('原生输入服务未接受文本，未继续提交。')
             time.sleep(.5)
@@ -436,6 +589,8 @@ class Explorer:
             selector=config.get(key,{})
             if selector.get('value','').strip():return self.find(selector)
             if not fallback:raise LoginBlocked('未识别到'+{'account_selector':'账号输入框','password_selector':'密码输入框','submit_selector':'登录按钮'}[key]+'；请先配置进入登录页的操作，或展开高级登录定位。')
+            if preset and key=='password_selector' and self.platform=='Android' and fallback.get('bounds'):
+                return None  # type() resolves the field again after focus.
             return self.find({'by':'xpath','value':fallback['path']})
         secure=next((n for n in fields if n['secure']),None)
         if preset:
@@ -604,7 +759,7 @@ class Explorer:
             raise LoginBlocked('60 秒内未收到登录接口成功结果，未继续探索；请检查账号、网络或二次验证。')
         if picker_seen and not store_selected:raise LoginBlocked('登录后停在门店选择页，未找到可进入的用例门店。')
         if store_selected:raise LoginBlocked('已点击登录门店，未能确认进入登录后页面。')
-        raise LoginBlocked('提交登录后 60 秒内未识别到切换门店页，也未确认登录后页面标识。')
+        raise LoginConfirmationTimeout('提交登录后 60 秒内未识别到切换门店页，也未确认登录后页面标识。')
 
     BUILTIN_STEP_ALIASES={'我的':['我的','Mine','My'],'通用设置':['通用设置','Common setting','General settings','Settings'],'语言':['语言','Language','Langue','Idioma','Sprache','言語','언어','Ngôn ngữ','Lingua']}
     def _step_labels(self,step):

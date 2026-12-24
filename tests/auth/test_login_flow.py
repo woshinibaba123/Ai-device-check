@@ -25,6 +25,16 @@ class Driver:
     def log(self,*args):pass
 
 class LoginFlowTests(unittest.TestCase):
+    def test_keyboard_hide_skips_only_confirmed_hidden_ime(self):
+        from unittest.mock import Mock
+        for state,count in [(False,1),(True,2),(None,2),(RuntimeError('unavailable'),2)]:
+            e=Explorer(Mock(side_effect=[state,None]),'test','Android',Mock(),Mock())
+            e.device_id='test'
+            login_flow.dismiss_keyboard(e)
+            self.assertEqual(e.call.call_count,count)
+            if count==2:self.assertTrue(e.call.call_args.args[1].endswith('/hide_keyboard'))
+
+
     def test_flutter_tab_suffix_confirms_existing_home(self):
         from unittest.mock import Mock
         e=Mock()
@@ -209,6 +219,19 @@ class LoginFlowTests(unittest.TestCase):
         self.assertLessEqual(exp.type.call_count,2)
 
 class FreshAccountReadTests(unittest.TestCase):
+    def test_stale_lookup_does_not_repeat_account_write(self):
+        from unittest.mock import Mock
+        exp=Mock()
+        exp.base='/session/test'
+        exp.stopped.return_value=False
+        exp.source.return_value='<hierarchy><node resource-id="login-account" class="android.widget.EditText"/></hierarchy>'
+        exp.find.side_effect=[RuntimeError('no such element'),'fresh','fresh']
+        exp.call.return_value='example'
+        with patch('devicecheck.auth.login_flow.time.sleep'):
+            login_flow.fill_account(exp,'example')
+        exp.type.assert_called_once()
+        self.assertEqual(exp.find.call_count,3)
+
     def test_focus_rebuild_uses_current_account_xpath(self):
         from unittest.mock import Mock
         from devicecheck.automation.automation import ELEMENT

@@ -30,7 +30,7 @@ def search_operations(step,operations):
     for op in operations:
         item=dict(op) if isinstance(op,dict) else op
         if isinstance(item,dict) and item.get('action') in ('input','web_input'):
-            if literal is not None:item['text']=literal
+            if literal is not None and '${' not in str(item.get('text','')):item['text']=literal
             elif not item.get('text'):item['text']='qa_search_'+uuid.uuid4().hex[:8]
             key=(item['action'],item.get('by','text' if item['action']=='web_input' else 'label'),item.get('value'))
             if literal is not None and key in inputs:continue

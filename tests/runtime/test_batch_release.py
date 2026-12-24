@@ -63,7 +63,7 @@ class BatchReleaseTests(unittest.TestCase):
         event=threading.Event();event.set()
         with patch.object(app,'BATCH_RUNNING',event), patch.object(app,'_run_batch',side_effect=RuntimeError('run failed')), patch.object(app,'finalize_batch') as finalize:
             with self.assertRaisesRegex(RuntimeError,'run failed'):app.run_batch([])
-            finalize.assert_called_once_with([])
+            finalize.assert_called_once_with([], close_pending=True)
         self.assertFalse(event.is_set())
 
     def test_corrupt_optional_cache_does_not_block_batch(self):
@@ -97,3 +97,15 @@ class BatchReleaseTests(unittest.TestCase):
             self.assertEqual(jobs['job']['status'], 'failed')
             self.assertEqual(report['status'], 'failed')
             self.assertFalse(app.BATCH_RUNNING.is_set())
+
+    def test_worker_launch_failure_closes_queued_jobs(self):
+        jobs={'job':{'status':'queued','logs':[]}}
+        event=threading.Event()
+        event.set()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(app,'ROOT',Path(tmp)), \
+             patch.object(app,'JOBS',jobs), patch.object(app,'BATCH_RUNNING',event), \
+             patch.object(threading.Thread,'start',side_effect=RuntimeError('launch')):
+            with self.assertRaisesRegex(RuntimeError,'launch'):
+                app.start_batch_worker([('job',{})])
+        self.assertFalse(event.is_set())
+        self.assertEqual(jobs['job']['status'],'failed')

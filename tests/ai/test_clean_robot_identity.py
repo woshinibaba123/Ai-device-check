@@ -173,7 +173,9 @@ class ResumeCurrentStoreTests(unittest.TestCase):
         e.call=call
         cfg={'goal':'进入门店列表，搜索并进入「塘人｜创意本帮菜(奥特莱斯店)」，然后查看清洁机器人','share_page':True,'fast_mode':False,'local_store_navigation':True,'resume_current_store':True,'max_actions':5,'seconds':30}
         with patch.object(op.automation,'parse_ui',side_effect=lambda s:e.nodes),patch.object(op.cancellation.Control,'sleep'):
-            r=op.run(e,cfg,ask=lambda *a,**kw:{'action':'blocked','reason':'stop'})
+            r=op.run(e,cfg,clock=lambda:0,ask=lambda *a,**kw:self.fail('加载期间不应调用模型'))
+        self.assertEqual(r['termination'],'needs_review')
+        self.assertLessEqual(len(r['steps']),76)
         self.assertEqual([s.get('origin') for s in r['steps']][0],'local_path')
         self.assertNotEqual(r.get('termination'),'store_context_mismatch')
 

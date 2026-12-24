@@ -121,7 +121,7 @@ def save(folder, scope_key, case_key, entry):
     operations=entry.get('plan',{}).get('requires',[])+entry.get('plan',{}).get('steps',[])
     if any(s.get('action')=='input_local' for s in operations):
         from devicecheck.cases import case_runner
-        try:case_runner.validate_plan(entry['plan'])
+        try:case_runner.validate_plan(entry['plan'],template=True)
         except (ValueError,TypeError,KeyError):return
     if not entry.get('plan') or any(s.get('action') in ('input_secret', 'workflow_case') or (s.get('action')!='input_local' and re.search(r'password|密码|密碼|账号|帐号|account|token|secret|验证码',s.get('value',''),re.I)) for s in operations) or excel_ai.safe_text(text) != text:
         return

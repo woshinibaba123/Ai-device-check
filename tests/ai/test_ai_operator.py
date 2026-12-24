@@ -169,7 +169,8 @@ class LiveTests(unittest.TestCase):
     def test_repeat_limit(self):
         result=self.run_with([{'action':'tap','target':'n0'}]*3)
         self.assertEqual(result['termination'],'repeated_action')
-        self.assertEqual(len(result['steps']),2)
+        self.assertEqual(len(result['steps']),1)
+        self.assertEqual(sum(call[0]=='POST' for call in self.e.calls),1)
     def test_secure_page_not_sent(self):
         self.e.nodes[0]['secure']=True
         with self.assertRaises(RuntimeError):self.run_with([])

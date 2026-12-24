@@ -58,7 +58,7 @@ def infer_store(root):
     for p in sorted((Path(root)/'.runtime/parsed-case-library').glob('*.json')):
         if not re.fullmatch('[a-f0-9]{32}',p.stem):continue
         for c in read(p,{}).get('cases',[]):
-            m=re.search(r'(?:本次测试目标门店|测试门店)[:：]\s*([^；;。\n]+)',c.get('precondition','')+'\n'+c.get('test_data',''))
+            m=re.search(r'(?:本次测试目标门店|测试门店)[ \t]*[：:=＝][ \t]*([^；;。\r\n]+)',c.get('precondition','')+'\n'+c.get('test_data',''))
             if m and PARAM not in m[1]:return m[1].strip()
     return ''
 
@@ -96,7 +96,7 @@ def status(root):
     cfg=config(root);s=state(root)
     memory=read(Path(root)/'.runtime/cloud-memory/state.json',{})
     return {'url':cfg.get('url',''),'read_configured':bool(cfg.get('read_token') or cfg.get('write_token')),'can_publish':bool(cfg.get('write_token')),
-            'auto_sync':cfg['auto_sync'],'target_robot':cfg.get('target_robot',''),'version':s.get('version',0),
+            'auto_sync':cfg['auto_sync'],'target_store':cfg.get('target_store',''),'target_robot':cfg.get('target_robot',''),'version':s.get('version',0),
             'last_sync':s.get('last_sync'),'conflicts':s.get('conflicts',[]),'last_error':s.get('last_error',''),
             'memory_sync':{k:memory.get(k) for k in ('last_sync','last_error','pending','uploaded','downloaded')} if memory.get('url')==cfg.get('url') else {}}
 
@@ -129,25 +129,48 @@ def replace(value,old,new):
 def suite_data(suite):return {k:copy.deepcopy(suite[k]) for k in wire.SUITE_KEYS if k in suite}
 def suite_hash(suite):return wire.digest(suite_data(suite))
 
+def parameterize_store(value,names):
+    """Keep identifiers, selector types and existing template tokens intact."""
+    if not names:return value
+    pattern=re.compile(r'({{[^{}]+}})|'+'|'.join(re.escape(n) for n in sorted(names,key=len,reverse=True)))
+    def visit(item):
+        if isinstance(item,list):return [visit(v) for v in item]
+        if isinstance(item,dict):
+            return {k:v if k in ('id','key','action','by','start_state','priority','module','scope','status','platforms')
+                    or (k=='value' and item.get('by')=='id') else visit(v) for k,v in item.items()}
+        if isinstance(item,str):return pattern.sub(lambda m:m[1] or PARAM,item)
+        return item
+    return visit(value)
+
+
 def build_snapshot(root,quick_scripts=None):
     from devicecheck.cases import parsed_cases, preset_flows
     store=parsed_cases.Store(Path(root)/'.runtime/parsed-case-library');suites=[]
     for item in store.listing():
         suite=store.ensure_modules(item['id'])
+        from devicecheck.cases.data_variables import check_credentials
+        for case in suite['cases']:check_credentials(case.get('test_data',''))
         suites.append({'id':suite['id'],'name':suite['name'],'cases':[{k:copy.deepcopy(c[k]) for k in wire.CASE_KEYS if k in c} for c in suite['cases']]})
     flows=[{k:copy.deepcopy(f[k]) for k in wire.FLOW_KEYS if k in f} for f in preset_flows.catalog(root)]
     quick=quick_scripts if quick_scripts is not None else read(folder(root)/'quick-scripts.json',{})
+    local_store=config(root).get('target_store')
+    stores={local_store} if local_store else set()
+    quick_stores=stores.copy()
     robots=set()
     for f in flows:
         for p in f.get('parameters',[]):
             key=p.get('key','')
-            if key in ('robot','device','target_robot','target_device'):
+            if key in ('store','target_store'):
+                if p.get('default') and p['default']!=PARAM:quick_stores.add(p['default'])
+                p['default']=PARAM
+            elif key in ('robot','device','target_robot','target_device'):
                 if p.get('default') and p['default']!=ROBOT_PARAM:robots.add(p['default'])
                 p['default']=ROBOT_PARAM
             elif re.search(r'account|password|token|secret|api_key',key,re.I):p['default']=''
     for text in quick.values():
         robots.update(re.findall(r'(?i)\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b',text))
-    data={'schema':wire.SCHEMA,'presets':flows,'quick_scripts':quick,'suites':suites}
+    data={'schema':wire.SCHEMA,'presets':parameterize_store(flows,stores),
+          'quick_scripts':parameterize_store(quick,quick_stores),'suites':parameterize_store(suites,stores)}
     for name in sorted(robots,key=len,reverse=True):
         if name!=ROBOT_PARAM:data=replace(data,name,ROBOT_PARAM)
 
@@ -168,7 +191,7 @@ def checked_release(release):
     from devicecheck.cases import case_runner
     for suite in release['data']['suites']:
         for case in suite['cases']:
-            if case.get('plan'):case_runner.validate_plan(case['plan'],require_assertion=not bool(case.get('partial_reason')))
+            if case.get('plan'):case_runner.validate_plan(case['plan'],template=True,require_assertion=not bool(case.get('partial_reason')))
     return release
 
 def publish(root,quick_scripts=None,note=''):
@@ -283,10 +306,17 @@ def bind_suite(suite,root):
     raw=json.dumps(suite,ensure_ascii=False)
     if PARAM not in raw and ROBOT_PARAM not in raw:return suite,''
     cfg=config(root);bound=copy.deepcopy(suite)
+    from devicecheck.stores.address_case_execution import test_stores
+    for index,row in enumerate(bound.get('cases',[])):
+        targets=test_stores(row.get('test_data') or '')-{PARAM}
+        if len(targets)==1 and PARAM in json.dumps(row,ensure_ascii=False):
+            target=next(iter(targets))
+            if len(target)<=100 and not any(c in target for c in ('"',"'","{","}")):
+                bound['cases'][index]=replace(row,PARAM,target)
     for marker,key in ((PARAM,'target_store'),(ROBOT_PARAM,'target_robot')):
         if cfg.get(key):bound=replace(bound,marker,cfg[key])
     raw=json.dumps(bound,ensure_ascii=False)
-    return bound,('请在云端用例库配置本机目标门店/设备后再运行' if PARAM in raw or ROBOT_PARAM in raw else '')
+    return bound,('请在已解析用例的本机运行参数中填写本机目标门店/设备后再运行' if PARAM in raw or ROBOT_PARAM in raw else '')
 
 def auto_sync(root,busy=lambda:False):
     def run():

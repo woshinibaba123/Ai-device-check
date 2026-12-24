@@ -130,7 +130,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(result['status'],'前置条件不满足');self.assertEqual(result['result'],'fail')
     def test_stop_does_not_pass_or_touch_app(self):
         result=self.execute({'action':'assert','value':'Ready'},stopped=True)
-        self.assertEqual(result['status'],'已停止');self.assertEqual(result['result'],'fail')
+        self.assertEqual(result['status'],'已停止');self.assertEqual(result['result'],'skip')
 
 if __name__=='__main__':unittest.main()
 

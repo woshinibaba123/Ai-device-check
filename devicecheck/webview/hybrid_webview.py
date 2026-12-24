@@ -112,17 +112,23 @@ style.textContent='#__vconsole, .vc-switch, .vc-mask {display:none !important;po
 
 # Shared discovery for snapshots and text actions: include real Vue/DOM handlers,
 # but exclude the embedded debug console from test targets.
-DOM_TARGETS = r"""
+DOM_DIALOGS = r"""
 const visible=e=>!!e.getClientRects().length&&getComputedStyle(e).visibility!=='hidden'&&!e.closest('#__vconsole');
-const text=e=>(e.innerText||e.getAttribute('aria-label')||e.getAttribute('placeholder')||e.getAttribute('title')||e.getAttribute('alt')||'').trim().replace(/\s+/g,' ');
-const vueTargets=new Set(),seenVNodes=new Set();
-const visitVNode=v=>{if(!v||seenVNodes.has(v))return;seenVNodes.add(v);if(v.elm&&v.data&&v.data.on&&Object.keys(v.data.on).some(k=>/click/i.test(k)))vueTargets.add(v.elm);for(const c of v.children||[])visitVNode(c);if(v.componentInstance)visitVNode(v.componentInstance._vnode);};
-for(const e of document.querySelectorAll('body *'))if(e.__vue__)visitVNode(e.__vue__._vnode);
-const actionable=e=>vueTargets.has(e)||e.matches('a,button,input,select,textarea,[role=button],label,li,[onclick],[tabindex]')||typeof e.onclick==='function'||!!(e._vei&&Object.keys(e._vei).some(k=>/click/i.test(k)))||!!(e.__vue__&&e.__vue__.$listeners&&e.__vue__.$listeners.click)||getComputedStyle(e).cursor==='pointer';
 const dialogs=[...document.querySelectorAll('.van-dialog,[role=dialog],.van-popup')].filter(visible);
 dialogs.sort((a,b)=>(Number(getComputedStyle(b).zIndex)||0)-(Number(getComputedStyle(a).zIndex)||0));
 const activeDialog=dialogs[0];
-const targets=()=>[...document.querySelectorAll('body *')].filter(e=>visible(e)&&actionable(e)&&(!activeDialog||activeDialog.contains(e)));
+"""
+DOM_TARGETS = DOM_DIALOGS + r"""
+const text=e=>(e.innerText||e.getAttribute('aria-label')||e.getAttribute('placeholder')||e.getAttribute('title')||e.getAttribute('alt')||'').trim().replace(/\s+/g,' ');
+const vueTargets=new Set(),seenVNodes=new Set();
+const visitVNode=v=>{if(!v||seenVNodes.has(v))return;seenVNodes.add(v);if(v.elm&&v.data&&v.data.on&&Object.keys(v.data.on).some(k=>/click/i.test(k)))vueTargets.add(v.elm);for(const c of v.children||[])visitVNode(c);if(v.componentInstance)visitVNode(v.componentInstance._vnode);};
+const actionable=e=>vueTargets.has(e)||e.matches('a,button,input,select,textarea,[role=button],label,li,[onclick],[tabindex]')||typeof e.onclick==='function'||!!(e._vei&&Object.keys(e._vei).some(k=>/click/i.test(k)))||!!(e.__vue__&&e.__vue__.$listeners&&e.__vue__.$listeners.click)||getComputedStyle(e).cursor==='pointer';
+// CSS and XPath resolve directly. Only text actions and snapshots need Vue listeners.
+const targets=()=>{
+  const elements=[...document.querySelectorAll('body *')];
+  for(const e of elements)if(e.__vue__)visitVNode(e.__vue__._vnode);
+  return elements.filter(e=>visible(e)&&actionable(e)&&(!activeDialog||activeDialog.contains(e)));
+};
 """
 
 
@@ -137,6 +143,8 @@ class StorefrontUnsupported(RuntimeError):
 class DOMTargetMissing(AssertionError):
     """No DOM target exists; no mutation was sent."""
 
+
+SCROLL_PAGE = """const nodes=[document.scrollingElement,...document.querySelectorAll('body *')].filter(e=>e&&e.getClientRects().length&&!e.closest('#__vconsole')&&e.scrollHeight>e.clientHeight+4&&(e===document.scrollingElement||/auto|scroll/.test(getComputedStyle(e).overflowY)));nodes.sort((a,b)=>b.clientWidth*b.clientHeight-a.clientWidth*a.clientHeight);const e=nodes[0];if(!e)return {scrolled:false};const before=e.scrollTop;e.scrollTop=Math.min(e.scrollHeight-e.clientHeight,before+e.clientHeight*.65);return {scrolled:e.scrollTop!==before,before,after:e.scrollTop};"""
 
 class WebView:
     def __init__(self,explorer,discovery_wait=0,*,reuse_context=False,origin='general'):
@@ -364,11 +372,14 @@ return {viewport_width:innerWidth,viewport_height:innerHeight,title:clean(docume
         self.collect_diagnostics()
         action=step['action']
         if action=='web_select_storefront_store':
+            target=step.get('target_store')
             deadline=time.monotonic()+15
+            finished_rows=None
             while not self.e.stopped() and time.monotonic()<deadline:
-                selection=self.js(DOM_TARGETS+"""
+                selection=self.js(DOM_DIALOGS+"""
 if(location.hash.split('?')[0]!=='#/storeAddressManage'||activeDialog)return {ready:false};
-const candidates=[...document.querySelectorAll('article[data-store-id]')].filter(visible).flatMap(row=>{
+const rows=[...document.querySelectorAll('article[data-store-id]')].filter(visible);
+const candidates=rows.flatMap(row=>{
   const empty=row.querySelector('[data-testid="store-address-no-storefront-photo"]');
   const button=row.querySelector('button[data-testid="store-address-change-storefront-photo"]');
   const name=row.querySelector('[data-testid="store-address-store-name"],.store-address-page__store-name');
@@ -377,15 +388,44 @@ const candidates=[...document.querySelectorAll('article[data-store-id]')].filter
      !button||button.disabled||!visible(button))return [];
   return [{store_id:row.dataset.storeId,store}];
 });
-return {ready:true,candidates};""",[step.get('text','')],read_only=True)
+if(candidates.some(row=>!arguments[1]||row.store===arguments[1]))return {ready:true,candidates};
+const list=rows[0]?.closest('.van-list,[role="feed"],.store-address-page')||
+           document.querySelector('.store-address-page');
+if(list&&visible(list)&&rows.every(row=>list.contains(row))){
+  const busy=list.getAttribute('aria-busy')==='true'||
+    [...list.querySelectorAll('[aria-busy="true"],.van-list__loading,.van-list__error-text,.van-loading,[role="progressbar"]')].some(visible);
+  const end=list.querySelector('.van-list__finished-text,[data-testid="store-address-list-end"]');
+  const empty=list.querySelector('[data-testid="store-address-empty"]');
+  const vm=list.__vue__||list.__vueParentComponent?.proxy;
+  const complete=vm?.finished===true&&vm.loading!==true&&vm.error!==true;
+  if(!busy&&((end&&visible(end))||complete||(!rows.length&&empty&&visible(empty)))){
+    return {ready:true,candidates,finishedRows:rows.map(row=>row.dataset.storeId),complete:true};
+  }
+}
+return {ready:true,candidates};""",
+                                  ['',target] if target else [step.get('text','')],read_only=True)
                 candidates=selection.get('candidates')
+                if target:
+                    matches=[row for row in candidates or [] if row['store']==target]
+                    if len(matches)>1:
+                        raise StorefrontUnsupported('指定门店名称重复，未选择门店')
+                    if matches:return {'action':action,**matches[0]}
+                    candidates=[]
                 if candidates:
                     return {'action':action,**random.choice(candidates)}
-                if selection['ready']:
-                    self.perform({'action':'web_scroll'})
+                # Confirm the same completed list twice. A stationary scroll
+                # alone is insufficient evidence while pagination is pending.
+                rows=selection.get('finishedRows')
+                if rows is not None and rows==finished_rows and (rows or selection.get('complete')):
+                    runtime_metrics.emit('storefront_search',outcome='list_exhausted')
+                    break
+                finished_rows=rows
+                if rows is None and selection.get("ready") and not self.e.stopped():
+                    self.js(SCROLL_PAGE)
                 time.sleep(.5)
             from devicecheck.cases.case_runner import CaseBlocked
             if self.e.stopped():raise CaseBlocked('用户停止')
+            if target:raise CaseBlocked('用例指定门店不支持上传门头照或未找到该门店')
             raise CaseBlocked('未找到可上传门头照的候选门店')
         if action=='web_observe':
             if step.get('address_test_ids'):
@@ -417,7 +457,7 @@ return {...out,total_dom_count:nodes.length,match_count:shown.length,has_data:sh
                 else:result.update({k:data.get(k) for k in ('total_dom_count','match_count','has_data','truncated')},texts=[automation.redact(t,self.e.secrets) for t in data.get('texts',[])])
             return result
         if action=='web_scroll':
-            return self.js("""const nodes=[document.scrollingElement,...document.querySelectorAll('body *')].filter(e=>e&&e.getClientRects().length&&!e.closest('#__vconsole')&&e.scrollHeight>e.clientHeight+4&&(e===document.scrollingElement||/auto|scroll/.test(getComputedStyle(e).overflowY)));nodes.sort((a,b)=>b.clientWidth*b.clientHeight-a.clientWidth*a.clientHeight);const e=nodes[0];if(!e)return {scrolled:false};const before=e.scrollTop;e.scrollTop=Math.min(e.scrollHeight-e.clientHeight,before+e.clientHeight*.65);return {scrolled:e.scrollTop!==before,before,after:e.scrollTop};""")
+            return self.js(SCROLL_PAGE)
         if action=='web_back':
             result=self.js("""const all=[...document.querySelectorAll('.van-nav-bar__left,i.van-icon-arrow-left,[aria-label="返回"],[aria-label="Back"]')];
 const visible=all.filter(e=>{if(e.closest('#__vconsole'))return false;const r=e.getBoundingClientRect(),s=getComputedStyle(e);if(r.width<=0||r.height<=0||s.visibility==='hidden'||s.display==='none'||Number(s.opacity)===0)return false;const x=r.left+r.width/2,y=r.top+r.height/2;if(x<0||y<0||x>=innerWidth||y>=innerHeight)return false;const hit=document.elementFromPoint(x,y);return hit&&(hit===e||e.contains(hit));});

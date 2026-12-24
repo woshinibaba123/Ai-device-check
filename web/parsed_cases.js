@@ -32,7 +32,10 @@
   const caseLayout=document.createElement('div');caseLayout.className='parsed-case-layout';
   const caseSidebar=document.createElement('div');list.classList.add('parsed-case-list');editor.className='parsed-case-editor';
   caseSidebar.append(filter,list);caseLayout.append(caseSidebar,editor);
-  controls.append(nameLabel,name,sourceInfo,actions,logPanel,caseLayout);
+  const preflight=document.createElement('div');
+  preflight.setAttribute('role','status');
+  preflight.style.cssText='font-size:13px;color:#875216;line-height:1.7;margin:6px 0';
+  controls.append(nameLabel,name,sourceInfo,actions,preflight,logPanel,caseLayout);
   card.append(heading,intro,toolbar,status,controls);
   document.getElementById('excelConversionCard').after(card);
   const open=button('已解析用例',()=>{showWorkspace('config');card.scrollIntoView({behavior:'smooth',block:'start'});loadList().catch(fail)});
@@ -118,6 +121,7 @@
   }
   function writeDraft(suiteId,caseId,draft){
     try{
+      if(draft&&[draft.base,draft.value].some(v=>variables({test_data:v}).issues.some(x=>x.includes('凭据'))))draft=null;
       if(draft)localStorage.setItem(draftKey(suiteId,caseId),JSON.stringify(draft));
       else localStorage.removeItem(draftKey(suiteId,caseId));
     }catch{}
@@ -139,8 +143,115 @@
     downloadLogs.href='/api/parsed-cases/logs/'+encodeURIComponent(id);
     downloadLogs.download=(suite.source_filename||suite.name)+'-操作日志.json';
   }
+  const credentialKey=/账号|帐号|密码|口令|令牌|密钥|凭据|account|password|passwd|token|secret|api[ _-]?key|^(?:user[ _-]?name|pwd)$/i;
+  function variables(c){
+    const values=new Map(), issues=[], required=new Set();
+    for(const line of (c.test_data||'').split(/\r?\n/)){
+      const match=line.match(/^\s*(?:【\d+】\s*)?([^：:=＝{}]+?)[：:=＝](.*)$/);
+      if(!match)continue;
+      const key=match[1].trim(), value=match[2].trim();
+      if(!key)continue;
+      if(credentialKey.test(key)){
+        if(value&&value!=='[本机数据]'&&value!=='[已隐藏]')issues.push('登录凭据请使用本机安全配置');
+        continue;
+      }
+      if(!values.has(key))values.set(key,new Set());
+      values.get(key).add(value);
+    }
+    for(const m of JSON.stringify(c.plan||{}).matchAll(/\$\{([^{}]+)\}/g)){
+      const key=m[1].trim();
+      if(['storefront_store','storefront_store_id'].includes(key))continue;
+      required.add(key);
+    }
+    for(const key of required){
+      if(credentialKey.test(key))issues.push('登录凭据请使用本机安全配置');
+      else if(!values.has(key)||values.get(key).has(''))issues.push('缺少必需变量 '+key);
+    }
+    for(const [key,set] of values){
+      if(set.size>1&&(required.has(key)||!['枚举','文案/枚举','按钮文案'].includes(key)))issues.push('同名变量值冲突 '+key);
+    }
+    return {issues,required};
+  }
+  function updatePreflight(){
+    if(!suite)return;
+    const config=window.cloudBindingStatus||{},missing=[],partial=[];
+    function openCase(c,field,issues=[]){
+      return async()=>{
+        try{
+          await flush();
+          selectedCase=c.id;
+          renderEditor();
+          const input=editor.querySelector('[aria-label="编辑用例'+field+'"]');
+          const examples=[];
+          if(issues.includes('缺少测试门店'))examples.push('测试门店=完整门店名称');
+          if(issues.includes('需填写唯一的机器人生产编号'))examples.push('机器人生产编号=实际生产编号');
+          for(const issue of issues)if(issue.startsWith('缺少必需变量 '))examples.push(issue.slice('缺少必需变量 '.length)+'=实际值');
+          if(examples.length){
+            const hint=document.createElement('small');
+            hint.style.cssText='display:block;color:#875216;white-space:pre-line';
+            hint.textContent='每行填写一项，已有同名字段请直接修改\n'+examples.join('\n');
+            input.before(hint);
+          }
+          input.scrollIntoView({block:'center'});
+          input.focus();
+        }catch(e){fail(e)}
+      };
+    }
+    for(const c of suite.cases){
+      if(!chosen.has(c.id))continue;
+      if(c.plan&&c.partial_reason)partial.push([c,[c.partial_reason]]);
+      const issues=variables(c).issues;
+      if(c.plan?.steps?.some(s=>s.action==='input_robot_test_number')){
+        const data=(c.test_data||'')+'\n'+(c.precondition||'');
+        const matches=data.matchAll(/^[ \t]*(?:【\d+】[ \t]*)?(?:机器人(?:生产)?编号|机器人机编|机编)[ \t]*[：:=＝][ \t]*([A-Za-z0-9][A-Za-z0-9_-]{3,63})(?=\s|[（(，,。；;]|$)/gm);
+        if(new Set(Array.from(matches,m=>m[1])).size!==1)issues.push('需填写唯一的机器人生产编号');
+      }
+      const raw=JSON.stringify(c);
+      const names=new Set(Array.from((c.test_data||'').matchAll(/^[ \t]*(?:【\d+】[ \t]*)?测试门店[ \t]*[：:=＝][ \t]*([^\r\n]*)/gm),m=>m[1].trim()).filter(n=>n&&n!=='{{target_store}}'));
+      if(!config.store&&raw.includes('{{target_store}}')&&names.size!==1)issues.push('缺少测试门店');
+      if(!config.robot&&raw.includes('{{target_robot}}'))issues.push('缺少本机设备标识');
+      if(issues.length)missing.push([c,issues]);
+    }
+    const expanded=preflight.querySelector('[data-partial]')?.open;
+    preflight.replaceChildren();
+    preflight.hidden=!missing.length&&!partial.length;
+    function section(rows,isPartial){
+      if(!rows.length)return;
+      const box=document.createElement('details'),title=document.createElement('summary');
+      if(isPartial)box.dataset.partial='true';
+      box.open=!isPartial||!!expanded;
+      title.textContent=rows.length+(isPartial?' 条用例步骤不完整，无法完整验证':' 条所选用例需要补充或修正数据');
+      const body=document.createElement('div');
+      body.style.cssText='max-height:280px;overflow:auto';
+      for(const [c,issues] of rows){
+        const row=document.createElement('div');
+        row.style.cssText='display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:6px;border-bottom:1px solid #e4eaf2';
+        const label=document.createElement('span');
+        label.style.cssText='flex:1;min-width:180px;overflow-wrap:anywhere;color:#344961';
+        label.textContent=c.id+' · '+c.title;
+        row.append(label,issues.join('、'));
+        if(isPartial)row.append(button('查看步骤',openCase(c,'业务步骤')));
+        else{
+          if(issues.some(x=>x!=='缺少本机设备标识'))row.append(button('填写测试数据',openCase(c,'测试数据',issues)));
+          for(const [issue,key,text] of [['缺少测试门店','target_store','设置默认门店'],['缺少本机设备标识','target_robot','填写设备标识']]){
+            if(issues.includes(issue))row.append(button(text,()=>{
+              const input=card.querySelector('input[name="'+key+'"]');
+              input.closest('details').open=true;
+              input.scrollIntoView({block:'center'});
+              input.focus();
+            }));
+          }
+        }
+        body.append(row);
+      }
+      box.append(title,body);preflight.append(box);
+    }
+    section(missing,false);section(partial,true);
+  }
+  window.addEventListener('cloud-bindings-changed',updatePreflight);
   function activate(){
     if(!suite)return;
+    updatePreflight();
     const mapping={}, fallback=defaultAccount();
     for(const c of suite.cases)if(chosen.has(c.id)){
       const module=moduleOf(c), account=moduleAccounts[module]||fallback;
@@ -174,7 +285,7 @@
     }
     if(recoverable.length)selectedCase=recoverable[0];
     chosen=new Set(suite.cases.map(c=>c.id));name.value=suite.name;controls.hidden=false;saveError=null;activate();renderList();renderEditor();
-    sourceInfo.textContent=suite.cloud_origin?'云端版本 '+suite.cloud_origin.version+' · 目标门店等运行参数在本机云端配置中填写':'来源 Excel：'+(suite.source_filename||'历史记录尚未关联原文件');
+    sourceInfo.textContent=suite.cloud_origin?'云端版本 '+suite.cloud_origin.version+' · 可在本机运行参数中设置默认门店和设备':'来源 Excel：'+(suite.source_filename||'历史记录尚未关联原文件');
     await loadLogs(id);
     if(pending.size){note('已恢复本机测试数据草稿，正在保存…');await drain();}
     else if(recoverable.length)note('已恢复本机测试数据草稿，请核对后编辑保存。');
@@ -243,6 +354,11 @@
   function schedule(caseId,field,value){
     if(field==='test_data'){
       const saved=suite.cases.find(c=>c.id===caseId)?.test_data||'';
+      if(variables({test_data:value}).issues.some(x=>x.includes('凭据'))){
+        pending.delete(caseId+'\0'+field);
+        saveError=Error('登录凭据请使用本机安全配置，测试数据未保存');
+        fail(saveError);return;
+      }
       writeDraft(suite.id,caseId,{base:saved,value});
     }
     queueEdit(caseId,field,value);
@@ -281,17 +397,25 @@
   function renderEditor(){
     editor.replaceChildren();const c=suite?.cases.find(c=>c.id===selectedCase);if(!c)return;
     const h=document.createElement('h3');h.textContent='编辑：'+c.title;editor.append(h);
-    const info=document.createElement('p');info.style.fontSize='12px';info.textContent='文本修改后自动保存。本机保留未保存的测试数据草稿；只修改测试数据无需重新分析。';editor.append(info);
+    const info=document.createElement('p');info.style.fontSize='12px';info.textContent='每行填写一个变量，例如 昵称=小林 或 广告名称：春季活动。支持 =、＝、:、：。在运行步骤 JSON 中用 ${昵称} 引用，保存后下次运行生效。固定文案不会自动替换。账号密码请使用本机安全配置。';editor.append(info);
+    const usage=document.createElement('p');usage.style.fontSize='12px';editor.append(usage);
+    function showUsage(row){
+      const {required,issues}=variables(row);
+      usage.textContent=[required.size?'已引用变量 '+[...required].join('、'):'',...issues].filter(Boolean).join(' · ');
+      usage.hidden=!usage.textContent;
+      usage.style.color=issues.length?'#b42318':'';
+    }
+    showUsage(c);
     for(const [field,label,rows] of [['title','标题',1],['precondition','前置条件',3],['test_data','测试数据',3],['steps','业务步骤',5],['expected','预期结果',4]]){
       const l=document.createElement('label');l.textContent=label;const input=rows===1?document.createElement('input'):document.createElement('textarea');
       const draft=field==='test_data'?readDraft(suite.id,c.id):null;
       if(rows>1)input.rows=rows;input.value=draft?.value??(c[field]||'');input.setAttribute('aria-label','编辑用例'+label);
-      input.oninput=()=>schedule(c.id,field,input.value);input.onblur=()=>flush().catch(fail);editor.append(l,input);
+      input.oninput=()=>{if(field==='test_data')showUsage({...suite.cases.find(row=>row.id===c.id),test_data:input.value});schedule(c.id,field,input.value)};input.onblur=()=>flush().catch(fail);editor.append(l,input);
       if(field==='test_data'&&c.plan?.steps?.some(s=>s.value==='门店地址管理'||String(s.value).includes('store-address-'))&&
           c.plan.steps.some(s=>s.action==='web_input'&&
           (s.value==='[data-testid="store-address-search"]'||s.value==='input[type=search]'||s.value==='input[type="search"]')&&s.text&&!s.text.startsWith('${'))){
         const hint=document.createElement('small');
-        hint.textContent='门店地址管理用例可单独写一行「测试门店：机器人激活门店02」。运行时替换搜索、断言和点击中的门店名，原 JSON 保留。删除该行即可恢复。';
+        hint.textContent='门店地址管理用例可单独写一行「测试门店=324」或「测试门店：机器人激活门店02」。运行时替换搜索、断言和点击中的门店名，原 JSON 保留。删除该行即可恢复。';
         editor.append(hint);
       }
       if(draft&&draft.base!==(c[field]||'')&&draft.value!==(c[field]||'')){
@@ -303,7 +427,7 @@
     }
     const technical=document.createElement('details'),summary=document.createElement('summary'),plan=document.createElement('textarea');
     summary.textContent='编辑运行步骤（JSON）';plan.rows=14;plan.value=JSON.stringify(c.plan||null,null,2);plan.dataset.planEditor='true';plan.setAttribute('aria-label','编辑运行步骤JSON');
-    plan.oninput=()=>{try{const value=JSON.parse(plan.value);schedule(c.id,'plan',value)}catch{pending.delete(c.id+'\0plan');saveError=Error('运行步骤 JSON 尚未完整，暂未保存');note(saveError.message)}};
+    plan.oninput=()=>{try{const value=JSON.parse(plan.value);showUsage({...suite.cases.find(row=>row.id===c.id),plan:value});schedule(c.id,'plan',value)}catch{pending.delete(c.id+'\0plan');saveError=Error('运行步骤 JSON 尚未完整，暂未保存');note(saveError.message)}};
     plan.onblur=()=>{try{JSON.parse(plan.value);flush().catch(fail)}catch{saveError=Error('运行步骤 JSON 格式不完整，请修正后再测试');fail(saveError)}};
     technical.append(summary,plan);editor.append(technical);
     if(c.partial_reason||c.needs_reanalysis){const p=document.createElement('p');p.textContent=c.partial_reason||'旧版本解析结果，需重新分析或修改运行步骤';p.style.cssText='font-size:12px;color:#9b702c';editor.append(p)}

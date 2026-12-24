@@ -7,6 +7,133 @@ from devicecheck.cases import case_runner, case_workbook
 from devicecheck.automation import popup_handler
 
 class CaseRunRegressions(unittest.TestCase):
+    def test_native_login_switch_reads_once_per_checkpoint(self):
+        from unittest.mock import Mock
+        from devicecheck.runtime import runtime_metrics
+        e=automation.Explorer(Mock(),'s','Android',lambda _:None,Mock())
+        e.app_package='com.example'
+        e.prepare_test_case=Mock()
+        e.wait_for_read=Mock()
+        e.tap=Mock()
+        checkpoints=[]
+        def source():
+            checkpoints.append(runtime_metrics.native_step_target.get())
+            field='login-verification-code' if e.tap.called else 'login-password'
+            return ('<hierarchy><node package="com.example" class="android.widget.EditText" resource-id="login-account"/>'
+                    '<node package="com.example" clickable="true" resource-id="login-switch-mode"/>'
+                    f'<node package="com.example" class="android.widget.EditText" resource-id="{field}"/></hierarchy>')
+        e.source=Mock(side_effect=source)
+        plan={'start_state':'login','steps':[{'action':'tap','by':'id','value':'login-switch-mode'},
+              {'action':'assert','by':'id','value':'login-verification-code'}]}
+        case={'id':'Sheet1:4','sheet':'S','row':4,'title':'登录方式','group':'手机 App','priority':'P0',
+              'precondition':'','mobile':True,'steps':'检查切换按钮','expected':'显示验证码','plan_text':json.dumps(plan)}
+        row=case_runner.run(e,{'cases':[case]},{'evidence_policy':'assertions'},lambda _:None,
+                            lambda *a:None,lambda _:None,lambda:False,lambda _:None)[0]
+        self.assertEqual(row['result'],'pass',row)
+        e.tap.assert_called_once()
+        self.assertEqual([target[2] for target in checkpoints if target],['tap','expect_new','assert'])
+        self.assertIsNone(runtime_metrics.native_step_target.get())
+
+    def test_login_mode_precondition_only(self):
+        from unittest.mock import Mock
+        password,code='login-password','login-verification-code'
+        for target,initial,after,setup,taps,status in [
+                (password,code,password,True,1,'pass'),
+                (code,password,code,True,1,'pass'),
+                (password,password,password,True,0,'pass'),
+                (password,code,code,True,1,'前置条件不满足'),
+                (password,code,password,False,0,'断言失败')]:
+            e=automation.Explorer(Mock(),'s','Android',lambda _:None,Mock())
+            e.prepare_test_case=Mock()
+            e.tap=Mock()
+            def source():
+                field=after if e.tap.called else initial
+                return ('<hierarchy><node class="android.widget.EditText" resource-id="login-account"/>'
+                        '<node clickable="true" resource-id="login-switch-mode"/>'
+                        f'<node class="android.widget.EditText" resource-id="{field}"/></hierarchy>')
+            e.source=e.settled_source=source
+            check={'action':'assert','by':'id','value':target}
+            plan={'start_state':'login','requires':[check] if setup else [],'steps':[check]}
+            case={'id':'Sheet1:2','sheet':'S','row':2,'title':'登录方式','group':'手机 App','priority':'P0',
+                  'precondition':'','mobile':True,'steps':'检查登录方式','expected':'登录方式','plan_text':json.dumps(plan)}
+            row=case_runner.run(e,{'cases':[case]},{'evidence_policy':'assertions'},lambda _:None,
+                                lambda *a:None,lambda _:None,lambda:False,lambda _:None)[0]
+            self.assertEqual(e.tap.call_count,taps,row)
+            self.assertEqual(row['result'] if status=='pass' else row['status'],status,row)
+
+    def test_login_switch_keyboard_retry(self):
+        from unittest.mock import Mock
+        for action,visible,appears in [('assert',False,True),('tap',False,True),
+                                       ('assert',False,False),('tap',True,True)]:
+            with self.subTest(action=action,visible=visible,appears=appears):
+                driver=Mock()
+                explorer=automation.Explorer(driver,'s','Android',lambda _:None,lambda *a:None)
+                explorer.prepare_test_case=Mock()
+                explorer.tap=Mock()
+                def hides():
+                    return [args for args in driver.call_args_list if args.args[1].endswith('/hide_keyboard')]
+                def source(*args,**kwargs):
+                    switch='<node clickable="true" resource-id="login-switch-mode"/>' if visible or (appears and hides()) else ''
+                    return '<hierarchy><node class="android.widget.EditText" resource-id="login-account"/>'+switch+'</hierarchy>'
+                explorer.settled_source=explorer.source=source
+                plan={'start_state':'login','steps':[{'action':action,'by':'id','value':'login-switch-mode'},
+                      {'action':'assert','by':'id','value':'login-account'}]}
+                case={'id':'Sheet1:4','sheet':'S','row':4,'title':'登录方式','group':'手机 App','priority':'P0',
+                      'precondition':'','mobile':True,'steps':'检查切换按钮','expected':'显示账号','plan_text':json.dumps(plan)}
+                row=case_runner.run(explorer,{'cases':[case]},{'evidence_policy':'assertions'},lambda _:None,
+                                    lambda *a:None,lambda _:None,lambda:False,lambda _:None)[0]
+                self.assertEqual(len(hides()),0 if visible else 1,row)
+                self.assertEqual(row['result'],'pass' if appears else 'fail',row)
+                self.assertEqual(explorer.tap.call_count,int(action=='tap'))
+
+    def test_password_setup_leaves_post_switch_assertion_intact(self):
+        from unittest.mock import Mock
+        events=[]
+        def source(*args,**kwargs):
+            field='login-password' if events and events[-1]=='prepare' else 'login-verification-code'
+            return ('<hierarchy><node class="android.widget.EditText" resource-id="login-account"/>'
+                    f'<node class="android.widget.EditText" resource-id="{field}"/>'
+                    '<node clickable="true" resource-id="login-switch-mode"/></hierarchy>')
+        explorer=automation.Explorer(lambda *a:None,'s','Android',lambda _:None,lambda *a:None)
+        explorer.settled_source=explorer.source=source
+        explorer.prepare_test_case=Mock()
+        explorer.test_credentials={'account':'example'}
+        explorer.find=Mock(return_value='field')
+        explorer.type=lambda *args:events.append('input')
+        explorer.tap=lambda node:events.append('switch')
+        password={'action':'assert','by':'id','value':'login-password'}
+        plan={'start_state':'login','steps':[password,
+              {'action':'input_local','by':'id','value':'login-account','text':'account'},
+              {'action':'tap','by':'id','value':'login-switch-mode'},password]}
+        case={'id':'Sheet1:5','sheet':'S','row':5,'title':'验证全院账号登录方式','group':'手机 App',
+              'priority':'P0','precondition':'【1】已输入全院账号，当前为密码登录','mobile':True,
+              'steps':'点击切换为验证码登录','expected':'保持密码登录','plan_text':json.dumps(plan)}
+        with patch.object(case_runner.login_flow,'ensure_password',side_effect=lambda _:events.append('prepare')):
+            row=case_runner.run(explorer,{'cases':[case]},{'evidence_policy':'assertions'},lambda _:None,
+                                lambda *a:None,lambda _:None,lambda:False,lambda _:None)[0]
+        self.assertEqual(events,['input','prepare','switch'],row)
+        self.assertIn('当前为验证码登录',row['reason'])
+        self.assertEqual(row['result'],'fail')
+
+    def test_login_restart_is_limited_to_verified_registration_exit(self):
+        from unittest.mock import Mock
+        from devicecheck.auth.auth_case_setup import LoginPageRecoveryBlocked
+        previous={'result':'pass','steps':[{'action':'assert_registration_info','status':'pass'}]}
+        error=LoginPageRecoveryBlocked('no login',[])
+        prepare=Mock(side_effect=[error,None])
+        restart=Mock()
+        case_runner.prepare_case_start(prepare,'login','account',previous,restart)
+        restart.assert_called_once()
+        prepare.invalidate.assert_called_once()
+        self.assertEqual(prepare.call_count,2)
+        prepare=Mock(side_effect=error)
+        with self.assertRaises(LoginPageRecoveryBlocked):
+            case_runner.prepare_case_start(prepare,'login',None,{},restart)
+        restart.assert_called_once()
+        with self.assertRaises(LoginPageRecoveryBlocked):
+            case_runner.prepare_case_start(prepare,'login',None,previous,restart)
+        self.assertEqual(restart.call_count,2)
+
     def test_legacy_staff_audit_case_opens_detail_before_checking_hidden_switch(self):
         selector=case_runner.hybrid_webview.STORE_AUDIT_ENTRY
         old_plan={'steps':[{'action':'tap','by':'id','value':'mine-staff-account-manage'},

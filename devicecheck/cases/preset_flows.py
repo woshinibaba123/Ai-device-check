@@ -34,5 +34,11 @@ def catalog(root=None):
                 if param is None:
                     param={'key':key,'label':label};flow.setdefault('parameters',[]).append(param)
                 param['default']=cfg.get(key,'')
+        # Cloud transport omits local source paths. Only restore evidence
+        # for an unchanged recipe, never attribute changed steps to old code.
+        if native and native.get('sources') and not flow.get('sources') and flow.get('steps')==native.get('steps'):
+            flow['sources']=native['sources']
+        elif not flow.get('sources'):
+            flow['sources']=[f"cloud-library/presets.json@{state['version']}#{flow['id']}"]
         base[flow['id']]=flow
     return list(base.values())

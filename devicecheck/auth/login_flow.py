@@ -298,6 +298,13 @@ def password_field(nodes):
 
 def dismiss_keyboard(explorer):
     if explorer.platform=='Android':
+        # Avoid the driver's hide timeout when the IME is already closed.
+        # Unknown state still uses Appium; never send an unconditional Back.
+        if isinstance(getattr(explorer,'device_id',None),str) and explorer.device_id:
+            try:
+                if explorer.call('GET',explorer.base+'/appium/device/is_keyboard_shown') is False:return
+            except RuntimeError:
+                if explorer.stopped():raise
         try:explorer.call('POST',explorer.base+'/appium/device/hide_keyboard',{})
         except Exception:
             if explorer.stopped():
@@ -462,7 +469,20 @@ def fill_account(explorer, account, selector=None):
     deadline=time.monotonic()+60;next_write=0
     while time.monotonic()<deadline:
         if explorer.stopped():raise LoginBlocked('登录已停止。')
-        eid,node=locate()
+        try:
+            eid,node=locate()
+        except RuntimeError as error:
+            # Flutter may rebuild the field between reading the tree and finding
+            # its element. Re-resolve only the lookup, never replay a submission.
+            if 'no such element' not in str(error).lower() or explorer.stopped():raise
+            explorer.log('账号控件定位失效，刷新页面后重新定位一次。')
+            time.sleep(.3)
+            if explorer.stopped():raise LoginBlocked('登录已停止。')
+            try:
+                eid,node=locate()
+            except RuntimeError as retry:
+                if 'no such element' not in str(retry).lower():raise
+                raise LoginBlocked('刷新后仍无法定位账号输入框，未提交登录。') from retry
         if eid is None:
             stable=0;time.sleep(.5);continue
         located=True
@@ -520,7 +540,7 @@ def close_release_notice(explorer,nodes):
     return True
 
 
-def enter_login_store(explorer,nodes,options=()):
+def enter_login_store(explorer,nodes,options=(),*,strict=False):
     """Choose a visible store on the dedicated login picker."""
     package=getattr(explorer,'app_package','')
     start=next((i for i,n in enumerate(nodes) if login_store_prompt(n)),len(nodes))
@@ -535,8 +555,12 @@ def enter_login_store(explorer,nodes,options=()):
         candidates.extend(n for n in rows if not n['clickable'] and n['bounds']
                           and not any(n['path'].startswith(parent['path']+'/') for parent in candidates))
     preferred,bare=options or ('','')
+    required=getattr(explorer,'required_login_store','')
+    if isinstance(required,str) and required:
+        preferred,strict=required,True
     if not candidates:return False
     matches=[n for n in candidates if n['label'].strip()==(preferred or bare)]
+    if strict and len(matches)!=1:return False
     selected=matches[0] if len(matches)==1 else candidates[0]
     explorer.log('登录门店选择页：进入'+('用例指定门店。' if preferred and len(matches)==1 else '页面可用门店。'))
     explorer.tap(selected)

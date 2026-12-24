@@ -1,5 +1,6 @@
 """Durable, editable parsed Excel suites, independent of workbook and temporary caches."""
 import copy
+from devicecheck.cases import data_variables
 import hashlib
 import json
 import re
@@ -21,7 +22,7 @@ def module_group(module):
 
 
 ROBOT_NUMBER_LINE=re.compile(
-    r'^[ \t]*(?:【\d+】[ \t]*)?(?:机器人(?:生产)?编号|机器人机编|机编)[ \t]*[：:=][ \t]*'
+    r'^[ \t]*(?:【\d+】[ \t]*)?(?:机器人(?:生产)?编号|机器人机编|机编)[ \t]*[：:=＝][ \t]*'
     r'([A-Za-z0-9][A-Za-z0-9_-]{3,63})(?=\s|[（(，,。；;]|$).*$',re.M)
 ROBOT_NUMBER_INPUTS={'register-robot-number','staff-login-robot-number'}
 
@@ -125,6 +126,7 @@ class Store:
                 source=original.get(entry['id'],{})
                 business=entry.get('business_steps',[])
                 raw={k:source.get(k,'') for k in FIELDS}
+                raw['test_data']=data_variables.mask_credentials(raw['test_data'])
                 raw['title']=entry.get('title') or raw['title'] or entry['id']
                 raw['steps']=raw['steps'] or '\n'.join(s.get('action','') for s in business)
                 raw['expected']=raw['expected'] or '\n'.join(s.get('expected','') for s in business)
@@ -158,6 +160,7 @@ class Store:
             self.commit(suite);self.record(suite,'renamed','已修改用例组名称');return suite
     def update_case(self,identifier,revision,case_id,changes):
         if not isinstance(changes,dict) or not changes or set(changes)-set(FIELDS)-{'plan'}:raise ValueError('用例修改字段无效')
+        if isinstance(changes.get('test_data'),str):data_variables.check_credentials(changes['test_data'])
         with LOCK:
             suite=self.get(identifier);self.check(suite,revision)
             row=next((c for c in suite['cases'] if c['id']==case_id),None)
@@ -183,7 +186,7 @@ class Store:
             if 'plan' in changes:
                 from devicecheck.ai import codebuddy_bridge
                 plan=changes['plan']
-                row['plan']=codebuddy_bridge.checked_plan(plan) if plan is not None else None
+                row['plan']=codebuddy_bridge.checked_template(plan) if plan is not None else None
                 row['needs_reanalysis']=plan is None;row['partial_reason']='' if plan is not None else '尚未绑定运行步骤'
             row['user_edited']=True
             self.commit(suite)
@@ -262,8 +265,15 @@ class Store:
         cases=[]
         for n,row in enumerate(suite['cases'],1):
             if case_ids is not None and row['id'] not in case_ids:continue
-            missing_binding=binding_error if any(marker in json.dumps(row,ensure_ascii=False) for marker in (cloud_library.PARAM,cloud_library.ROBOT_PARAM)) else ''
+            missing_binding=''
+            if binding_error:
+                raw=json.dumps(row,ensure_ascii=False)
+                missing=[name for marker,name in ((cloud_library.PARAM,'本机目标门店'),(cloud_library.ROBOT_PARAM,'本机设备标识')) if marker in raw]
+                if missing:missing_binding='请在已解析用例的本机运行参数中填写'+'、'.join(missing)+'并保存'
             plan=row.get('plan') if not row.get('needs_reanalysis') and not missing_binding else None
+            if plan:
+                from devicecheck.cases.login_setup import prepare_plan
+                plan=row['plan']=prepare_plan(plan,row)
             if plan and any(s['action']=='input' and s.get('value') in ROBOT_NUMBER_INPUTS for s in plan['steps']):
                 plan=bind_robot_test_data(plan,row)
             cases.append({**{k:row.get(k,'') for k in FIELDS},'id':row['id'],'sheet':'已解析用例','row':n,'module':module_group(row.get('module')),
@@ -320,14 +330,14 @@ def _reanalyze(cfg,progress):
         progress('library_binding','正在重新分析 '+str(offset+1)+'～'+str(offset+len(batch))+' / '+str(len(selected))+' 条')
         result=bridge.generate({**settings,'binding_only':True,'auto_bind':True,'strict_excel':True,
             'include_source':bool(settings.get('source') or settings.get('h5_source')),'document':document,
-            'outline':excel_execution_policy.RULES if settings['excel_observation_mode'] else '按保存的业务步骤和预期匹配运行步骤'},progress)
+            'outline':(excel_execution_policy.RULES if settings['excel_observation_mode'] else '按保存的业务步骤和预期匹配运行步骤')+'\n'+data_variables.PROMPT},progress)
         if len(result['cases'])!=len(batch):raise ValueError('重新分析返回的用例数量不一致，未覆盖保存内容')
         for old,new in zip(batch,result['cases']):entries[old['id']]=new
     with LOCK:
         current=store.get(suite['id']);store.check(current,suite['revision'])
         for row in current['cases']:
             if row['id'] not in entries:continue
-            new=entries[row['id']];row.update(business_steps=new['business_steps'],plan=new.get('plan'),
+            new=entries[row['id']];row.update(business_steps=new['business_steps'],plan=data_variables.prefer_references(new.get('plan'),row.get('test_data','')),
                 partial_reason=new.get('blocked_reason',''),needs_reanalysis=not bool(new.get('plan')),user_edited=True)
         current['settings']=settings
         saved=store.commit(current)

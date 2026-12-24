@@ -46,6 +46,38 @@ class StoreTests(unittest.TestCase):
         self.store.update_case(saved['id'],saved['revision'],'Sheet:2',{'test_data':'测试门店： '})
         self.assertEqual(preview()['plan']['steps'][2]['text'],old)
 
+    def test_explicit_login_store_does_not_fall_back(self):
+        from devicecheck.auth import login_flow
+        from devicecheck.automation import automation
+        explorer=MagicMock(app_package='',required_login_store='指定店')
+        nodes=automation.parse_ui('<hierarchy><node text="请选择您要登录的门店:"/><node text="其他店" clickable="true"/></hierarchy>')
+        self.assertFalse(login_flow.enter_login_store(explorer,nodes))
+        explorer.tap.assert_not_called()
+
+    def test_assignment_separators_for_login_and_robot(self):
+        from devicecheck.cloud import cloud_library
+        for sep in ('=', '＝', ':', '：'):
+            with self.subTest(sep=sep):
+                data=f'【1】登录门店 {sep} 登录店\n【2】测试门店 {sep} 324\n机编 {sep} TEST-123'
+                self.assertEqual(case_runner.login_store_name(data),'登录店')
+                self.assertEqual(parsed_cases.robot_test_number({'test_data':data}),'TEST-123')
+                suite=self.store.get(self.suite['id'])
+                suite['cases'][0]['test_data']=data
+                self.store.commit(suite)
+                self.assertEqual(cloud_library.infer_store(self.root),'324')
+
+    def test_numbered_store_assignment_binds_all_photo_actions(self):
+        from devicecheck.stores import address_case_execution as address
+        search={'action':'web_input','by':'css','value':'[data-testid="store-address-search"]','text':'原店'}
+        click={'action':'web_tap','by':'xpath','value':'''//article[@data-testid="store-address-row"][normalize-space(.)='原店']'''}
+        plan={'steps':[search,click,search,{**click,'action':'web_assert','text':'原店'}],'requires':[]}
+        for sep in ('=', '＝', ':', '：'):
+            bound=address.bind_test_store(plan,'【4】测试门店'+sep+'324')
+            self.assertNotIn('原店',str(bound))
+            self.assertEqual(bound['steps'][0]['text'],'324')
+            self.assertIn("'324'",bound['steps'][1]['value'])
+        self.assertEqual(search['text'],'原店')
+
     def test_store_override_ambiguity_and_other_inputs(self):
         from devicecheck.stores import address_case_execution as address
         search={'action':'web_input','by':'css','value':'[data-testid="store-address-search"]','text':'A'}
@@ -200,6 +232,18 @@ class HTTPTests(unittest.TestCase):
         import urllib.request
         req=urllib.request.Request(self.base+path,data=json.dumps(data).encode() if data is not None else None,headers={'Content-Type':'application/json',**({'Origin':origin} if origin else {})})
         with self.opener.open(req,timeout=5) as r:return json.load(r)
+    def test_missing_variable_stops_before_device_setup(self):
+        import urllib.error
+        saved=self.request('/api/parsed-cases/update',{'id':self.suite['id'],'revision':self.suite['revision'],
+            'case_id':'Sheet:2','changes':{'plan':{'steps':[{'action':'assert','value':'${结果}'}]}}})
+        options={'library_id':saved['id'],'library_revision':saved['revision']}
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.request('/api/batch',{'test_mode':'cases','cases':options})
+        self.assertEqual(caught.exception.code,400)
+        error=json.load(caught.exception)['error']
+        self.assertIn('Sheet:2',error)
+        self.assertIn('缺少必需变量：结果',error)
+
     def test_listing_update_preview_and_delete(self):
         self.assertEqual(len(self.request('/api/parsed-cases')),1)
         saved=self.request('/api/parsed-cases/update',{'id':self.suite['id'],'revision':self.suite['revision'],'case_id':'Sheet:2','changes':{'title':'自动保存'}})

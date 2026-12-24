@@ -11,6 +11,25 @@ def sample(title='地址用例'):
     return {'id':SUITE,'name':'团队地址用例','revision':0,'created_at':parsed_cases.now(),'updated_at':parsed_cases.now(),'source_path':'/private/workstation/original.xlsx','cases':[{'id':'c1','title':title,'priority':'P0','precondition':'测试门店：492KM','steps':'查看492KM','expected':'显示492KM','test_data':'测试门店：492KM','plan':{'steps':[{'action':'assert','value':'492KM'}]},'partial_reason':'','needs_reanalysis':False}]}
 
 class CloudTests(unittest.TestCase):
+    def test_case_store_precedes_local_default(self):
+        suite=client.replace(sample(),'492KM',client.PARAM)
+        suite['cases'][0]['test_data']='【4】测试门店=324'
+        for local in ('','其他门店'):
+            client.save_config(self.recipient,{'target_store':local})
+            bound,error=client.bind_suite(suite,self.recipient)
+            self.assertFalse(error)
+            self.assertEqual(bound['cases'][0]['plan']['steps'][0]['value'],'324')
+
+    def test_local_store_setting_binds_legacy_cases_without_editing_source(self):
+        store=parsed_cases.Store(self.recipient/'.runtime/parsed-case-library')
+        store.commit(client.replace(sample(),'492KM',client.PARAM))
+        client.save_config(self.recipient,{'target_store':''})
+        self.assertIn('本机目标门店',store.book(SUITE)['cases'][0]['ai_pending'])
+        client.save_config(self.recipient,{'target_store':'门店B'})
+        self.assertEqual(client.status(self.recipient)['target_store'],'门店B')
+        self.assertIn('门店B',store.book(SUITE)['cases'][0]['plan_text'])
+        self.assertIn(client.PARAM,store.get(SUITE)['cases'][0]['test_data'])
+
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup);self.root=Path(self.temp.name)
         self.server=cloud_server.make_server('127.0.0.1',0,self.root/'server.sqlite3',READ,WRITE)

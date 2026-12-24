@@ -178,8 +178,15 @@ class FastLoopTests(unittest.TestCase):
         def type_value(*a):
             self.e.nodes=[node('加载中')];waiting[0]=1
         self.e.source=source;self.e.call=call;self.e.type=type_value
-        result=ai_operator.run(self.e,self.cfg,ask=lambda *a,**kw:self.fail('Search readiness must not ask the model'))
-        self.assertEqual(result['model_calls'],0)
+        # The loop continues past legacy max_actions. Only the final detail
+        # page may ask for a decision, never the loading/search page.
+        self.cfg['checkpoints']=['门店详情']
+        def finish(*args,**kwargs):
+            self.assertEqual(self.e.nodes[0]['label'],'门店详情')
+            return {'action':'done'}
+        result=ai_operator.run(self.e,self.cfg,ask=finish)
+        self.assertEqual(result['model_calls'],1)
+        self.assertEqual(result['termination'],'goal_checked')
         self.assertEqual([s['action'] for s in result['steps']],['tap','input','tap'])
         self.assertIn('search_ready_ms',result['steps'][1]['timings'])
 
@@ -222,7 +229,8 @@ class FastLoopTests(unittest.TestCase):
         self.cfg.update(goal='查看页面',max_actions=2)
         self.e.nodes=[node('Real')]
         prompts=[]
-        answers=iter([{'steps':[{'action':'tap','label':'Invented'}]},{'action':'tap','target':'n0'}])
+        self.cfg['checkpoints']=['Real']
+        answers=iter([{'steps':[{'action':'tap','label':'Invented'}]},{'action':'tap','target':'n0'},{'action':'done'}])
         def ask(prompt,*a,**kw):prompts.append(prompt);return next(answers)
         result=ai_operator.run(self.e,self.cfg,ask=ask)
         self.assertEqual(sum(c[0]=='POST' for c in self.e.calls),1)
@@ -242,12 +250,14 @@ class FastLoopTests(unittest.TestCase):
     def test_premature_blocked_replans_available_store_navigation_once(self):
         self.cfg.update(goal='我需要查看门店列表，然后下发呼叫任务',max_actions=2)
         self.e.nodes=[node('Store\nTab 2 of 4')]
-        answers=iter([{'action':'blocked','reason':'任务下发不支持'},{'action':'tap','target':'n0'}])
+        answers=iter([{'action':'blocked','reason':'任务下发不支持'},{'action':'tap','target':'n0'},
+                      {'action':'blocked','reason':'已完成导航，未下发任务'}])
         result=ai_operator.run(self.e,self.cfg,ask=lambda *a,**kw:next(answers))
         self.assertEqual(len(result['steps']),1)
         self.assertEqual(result['steps'][0]['action'],'tap')
         self.assertEqual(result['recoveries'][0]['action'],'recheck_available_navigation')
-        self.assertNotIn('termination_detail',result)
+        self.assertEqual(result['termination_detail'],'已完成导航，未下发任务')
+        self.assertEqual(len(result['recoveries']),1)
 
     def test_repeated_blocked_is_bounded_and_last_reason_is_saved(self):
         self.cfg.update(goal='我需要查看门店列表，然后下发呼叫任务',max_actions=5)

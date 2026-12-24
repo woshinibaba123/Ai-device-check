@@ -8,6 +8,121 @@ LOGIN='<hierarchy><node class="android.widget.EditText" package="com.example"/><
 
 
 class SettledWebViewTests(unittest.TestCase):
+    def test_short_observation_window_still_requires_three_reads(self):
+        from devicecheck.runtime import runtime_metrics
+        for phase,delay in [('before_step',.2),('login_recovery',.2),('case_navigation',.5)]:
+            e=Explorer(Mock(),'test','Android',Mock(),Mock(),stopped=lambda:False)
+            e.source=Mock(return_value=A)
+            waits=[]
+            e.wait_for_read=waits.append
+            token=runtime_metrics.settled_source_reason.set(phase)
+            try:
+                self.assertEqual(e.settled_source(),A)
+                self.assertEqual(waits,[.2,delay])
+                self.assertEqual(e.source.call_count,3)
+            finally:runtime_metrics.settled_source_reason.reset(token)
+
+    def test_identical_android_snapshots_need_a_real_observation_interval(self):
+        from devicecheck.runtime import runtime_metrics
+        token=runtime_metrics.settled_source_reason.set('before_step')
+        try:
+            for sources,count in [([A,A],2),([A,B,B,B],4),([LOGIN]*3,3)]:
+                e=Explorer(Mock(),'test','Android',Mock(),Mock(),stopped=lambda:False)
+                e.source=Mock(side_effect=sources)
+                clock=[0.]
+                e.wait_for_read=lambda delay:clock.__setitem__(0,clock[0]+.55)
+                with patch('devicecheck.automation.automation.time.monotonic',lambda:clock[0]):
+                    self.assertEqual(e.settled_source(),sources[-1])
+                self.assertEqual(e.source.call_count,count)
+        finally:runtime_metrics.settled_source_reason.reset(token)
+
+    def test_native_id_requires_unique_fresh_app_control(self):
+        from devicecheck.runtime import runtime_metrics as metrics
+        e=Explorer(Mock(),'test','Android',Mock(),Mock())
+        e.app_package='com.example'
+        e.wait_for_read=lambda _:None
+        login='<node package="com.example" class="android.widget.EditText" resource-id="login-account"/>'
+        button='<node package="com.example" clickable="true" resource-id="login-switch-mode"/>'
+        def tree(body):return '<hierarchy>'+login+body+'</hierarchy>'
+        token=metrics.native_step_target.set(('login-switch-mode',True,'tap'))
+        try:
+            for body,reads in [(button,1),(button*2,3),(button.replace('com.example','other'),3),
+                               (button+'<node class="android.webkit.WebView"/>',3)]:
+                e.source=Mock(return_value=tree(body))
+                self.assertEqual(e.settled_source(),tree(body))
+                self.assertEqual(e.source.call_count,reads)
+            e.source=Mock(side_effect=[tree(button+'<node class="android.widget.ProgressBar"/>')]+[tree(button)]*3)
+            self.assertEqual(e.settled_source(),tree(button))
+            self.assertEqual(e.source.call_count,4)
+        finally:metrics.native_step_target.reset(token)
+
+    def test_native_step_revalidates_recent_tree_and_bounds(self):
+        from devicecheck.runtime import runtime_metrics as metrics
+        e=Explorer(Mock(),'test','Android',Mock(),Mock())
+        e.app_package='com.example'
+        e.wait_for_read=lambda _:None
+        page=A.replace('text="详情"','resource-id="detail" text="详情"')
+        phase=metrics.settled_source_reason.set('before_step')
+        target=metrics.native_step_target.set(('detail',False,'tap'))
+        try:
+            for xml,count in [(page,3),(page,1),(page.replace('详情','新详情'),3)]:
+                e.source=Mock(return_value=xml)
+                self.assertEqual(e.settled_source(),xml)
+                self.assertEqual(e.source.call_count,count)
+        finally:
+            metrics.native_step_target.reset(target)
+            metrics.settled_source_reason.reset(phase)
+
+    def test_web_checkpoint_requires_unchanged_recent_app_tree(self):
+        from devicecheck.runtime import runtime_metrics as metrics
+        e=Explorer(Mock(),'test','Android',Mock(),Mock())
+        e.app_package='com.example'
+        e.wait_for_read=lambda _:None
+        web=A.replace('</hierarchy>','<node package="com.example" class="android.webkit.WebView"/></hierarchy>')
+        phase=metrics.settled_source_reason.set('after_h5_step')
+        target=metrics.native_step_target.set(('',False,'web_checkpoint'))
+        try:
+            for xml,count in [(web,3),(web,1),(web.replace('详情','新页面'),3)]:
+                e.source=Mock(return_value=xml)
+                self.assertEqual(e.settled_source(),xml)
+                self.assertEqual(e.source.call_count,count)
+            e._recent_native_tree=(e._recent_native_tree[0]-4,e._recent_native_tree[1])
+            e.source.reset_mock()
+            e.settled_source()
+            self.assertEqual(e.source.call_count,3)
+        finally:
+            metrics.native_step_target.reset(target)
+            metrics.settled_source_reason.reset(phase)
+
+    def test_switch_appearing_during_keyboard_retry_skips_extra_reads(self):
+        from devicecheck.runtime import runtime_metrics as metrics
+        e=Explorer(Mock(),'test','Android',Mock(),Mock())
+        e.app_package='com.example'
+        e.wait_for_read=lambda _:None
+        login=LOGIN.replace('EditText"','EditText" resource-id="login-account"',1)
+        ready=login.replace('text="登录"','text="切换" resource-id="login-switch-mode"')
+        e.source=Mock(side_effect=[login,ready])
+        phase=metrics.settled_source_reason.set('native_locator_retry')
+        target=metrics.native_step_target.set(('login-switch-mode',True,'tap'))
+        try:
+            self.assertEqual(e.settled_source(),ready)
+            self.assertEqual(e.source.call_count,2)
+        finally:
+            metrics.native_step_target.reset(target)
+            metrics.settled_source_reason.reset(phase)
+
+    def test_loading_screen_keeps_normal_poll_interval(self):
+        from devicecheck.runtime import runtime_metrics
+        e=Explorer(Mock(),'test','Android',Mock(),Mock(),stopped=lambda:False)
+        e.source=Mock(side_effect=['<hierarchy><node class="android.widget.ProgressBar"/></hierarchy>',A,A,A])
+        waits=[]
+        e.wait_for_read=waits.append
+        token=runtime_metrics.settled_source_reason.set('before_step')
+        try:
+            self.assertEqual(e.settled_source(),A)
+            self.assertEqual(waits,[.5,.5,.5])
+        finally:runtime_metrics.settled_source_reason.reset(token)
+
     def test_verified_tree_uses_one_fresh_read_and_changed_tree_uses_two(self):
         from devicecheck.runtime import runtime_metrics
         original=A.replace('</hierarchy>','<node class="android.webkit.WebView" /></hierarchy>')

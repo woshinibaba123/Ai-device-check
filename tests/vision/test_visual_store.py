@@ -62,3 +62,29 @@ class QueryAccountingTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,'model failed'):
                 visual_store.enter(e,'目标门店',{},on_query=callback)
         callback.assert_called_once()
+
+class StoreEntryRegression(unittest.TestCase):
+    def test_second_exact_card_needs_detail_title_confirmation(self):
+        from unittest.mock import Mock,patch
+        from devicecheck.vision import visual_store
+        from devicecheck.vision.vision_probe import test_image
+        e=Mock(secrets=[])
+        e.stopped.return_value=False
+        search={'page':'store_search','search_text':'目标门店','store_names':['其他门店','目标门店']}
+        for title in ('其他门店','目标门店'):
+            detail={'page':'store_detail','store_name':title}
+            replies=[{'value':v} for v in [search,{'center':[150,220]}]+[detail]*4]
+            with patch.object(visual_store,'AndroidVisual') as visual, \
+                    patch.object(visual_store,'frame_matches',return_value=True), \
+                    patch.object(visual_store.midscene_bridge,'query',side_effect=replies) as query, \
+                    patch.object(visual_store.cancellation.Control,'sleep'):
+                visual.return_value.screenshot.return_value=test_image()
+                if title=='目标门店':
+                    result=visual_store.enter(e,'目标门店',{})
+                    self.assertEqual(result['selected_store'],title)
+                    self.assertEqual(result['model_calls'],3)
+                else:
+                    with self.assertRaisesRegex(ValueError,'已点击门店卡片'):
+                        visual_store.enter(e,'目标门店',{})
+                self.assertIn('目标门店',query.call_args_list[1].args[1])
+                visual.return_value.tap.assert_called_once()

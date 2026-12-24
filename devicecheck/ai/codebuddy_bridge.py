@@ -293,8 +293,8 @@ def parse_json(value):
     raise ValueError('AI 返回的 JSON 不完整或格式错误，未执行任何步骤；请缩小范围后重新匹配')
 
 
-def checked_plan(plan, require_assertion=True):
-    checked=case_runner.validate_plan(plan,require_assertion=require_assertion)
+def checked_plan(plan, require_assertion=True, *, template=False):
+    checked=case_runner.validate_plan(plan,require_assertion=require_assertion,template=template)
     initial_routes={s['value'] for s in checked['requires'] if s['action']=='assert_route'}
     if len(initial_routes)>1:raise ValueError('前置路由断言互相矛盾')
     for step in checked['steps']:
@@ -316,6 +316,10 @@ def checked_plan(plan, require_assertion=True):
     if require_assertion and checked['steps'][-1]['action'] not in ('assert','assert_absent','assert_enabled','assert_count','assert_selected','assert_route','assert_input','assert_location_prompt','wait_robot_number','assert_registration_info','assert_staff_machine_info','advance_registration_machine','save','dispatch','web_assert','web_assert_input','web_save','workflow_case','record','web_observe'):
         raise ValueError('用例最后一步必须验证预期结果')
     return checked
+
+
+def checked_template(plan,require_assertion=True):
+    return checked_plan(plan,require_assertion,template=True)
 
 
 def validate_document(document):
@@ -345,7 +349,8 @@ def validate_document(document):
         else:
             if row['blocked_reason']:
                 raise ValueError('待补充用例不能同时带有执行计划')
-            row['plan'] = checked_plan(plan)
+            from devicecheck.cases.login_setup import prepare_plan
+            row['plan'] = prepare_plan(checked_template(plan),row)
         if 'business_steps' in case:
             steps=case['business_steps']
             if not isinstance(steps,list) or not 1<=len(steps)<=30:raise ValueError('业务步骤数量无效')
@@ -367,7 +372,7 @@ def validate_document(document):
                 if notes:item['automation_observation_notes']=notes
                 if status in ('candidate','partial'):
                     policy=step.get('automation_execution_policy') or (row.get('plan') or {}).get('execution_policy')
-                    candidate=checked_plan({'steps':step.get('automation_steps',[]),'start_state':step.get('automation_start_state',row.get('plan',{}).get('start_state','home') if row.get('plan') else 'home'),**({'execution_policy':policy} if policy else {})},False)
+                    candidate=checked_template({'steps':step.get('automation_steps',[]),'start_state':step.get('automation_start_state',row.get('plan',{}).get('start_state','home') if row.get('plan') else 'home'),**({'execution_policy':policy} if policy else {})},False)
                     if policy:item['automation_execution_policy']=policy
                     item['automation_steps']=candidate['steps']
                     if candidate.get('start_state'):item['automation_start_state']=candidate['start_state']
@@ -524,7 +529,7 @@ def apply_bindings(document,response,observation_mode=False):
                     reason,notes=excel_policy.observation_reason(reason)
                     if notes:step['automation_observation_notes']=notes
                 if not operations:raise ValueError(reason or '尚未找到可靠定位或验证方式')
-                checked=checked_plan({'steps':operations,'start_state':state,**({'execution_policy':excel_policy.POLICY} if observation_mode else {})},False)['steps']
+                checked=checked_template({'steps':operations,'start_state':state,**({'execution_policy':excel_policy.POLICY} if observation_mode else {})},False)['steps']
                 coverage=binding_coverage_issues(step,checked)
                 if dependency_gap is not None:coverage.append('依赖的第 '+str(dependency_gap)+' 步尚未完整匹配，当前步骤不能独立视为可执行')
                 if coverage:reason='；'.join(([reason] if reason else [])+coverage)[:600]

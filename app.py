@@ -565,7 +565,9 @@ def run_job(jid, cfg):
             job['h5_driver_ready']=bool(driver)
             if driver:
                 caps['appium:chromedriverExecutable']=driver
-                caps['appium:recreateChromeDriverSessions']=True
+                # AndroidDriver checks the window on re-entry and restarts a
+                # detached session. Keep it warm across case DOM checkpoints.
+                caps['appium:recreateChromeDriverSessions']=cfg.get('test_mode')!='cases'
             # Flutter 页面有光标闪烁等持续动画，UiAutomator2 默认等待 UI 空闲会拖死页面树抓取。
             # 真机上一律限制快照深度并跳过不重要节点：实测可把偶发 47~90 秒的页面树抓取压回秒级。
             android_settings={'waitForIdleTimeout':0,'waitForSelectorTimeout':0,'actionAcknowledgmentTimeout':3000}
@@ -666,7 +668,7 @@ def run_job(jid, cfg):
             try:
                 actual_settings=request('GET',f'/session/{sid}/appium/settings')
                 if not isinstance(actual_settings,dict):raise RuntimeError('驱动设置响应不是对象')
-                job['uiautomator2_settings']={k:actual_settings.get(k) for k in ('waitForIdleTimeout','waitForSelectorTimeout','snapshotMaxDepth','ignoreUnimportantViews','enableMultiWindows','enableTopmostWindowFromActivePackage')}
+                job['uiautomator2_settings']={k:actual_settings.get(k) for k in ('waitForIdleTimeout','waitForSelectorTimeout','actionAcknowledgmentTimeout','snapshotMaxDepth','ignoreUnimportantViews','enableMultiWindows','enableTopmostWindowFromActivePackage')}
                 log('已读取设备端实际 UiAutomator2 设置：'+json.dumps(job['uiautomator2_settings'],ensure_ascii=False))
             except (RuntimeError,TimeoutError) as error:
                 log('设备端驱动设置读取失败：'+type(error).__name__)
@@ -1047,12 +1049,13 @@ def run_job(jid, cfg):
         # PDF 在下载接口按需实时生成，不再逐任务同步生成，避免阻塞批次锁数分钟。
 
 
-def finalize_batch(jids):
+def finalize_batch(jids, *, close_pending=False):
     """批次结束后给每个任务补明确的结束标记，避免“正在中断”成为最后一行。"""
     with LOCK:
         for jid in jids:
             job=JOBS.get(jid)
             if not job:continue
+            if not close_pending and job.get('status') in ('queued','running'):continue
             stop_requested = job.pop('stop_requested', False)
             if job.get('status') in ('queued', 'running'):
                 job['status'] = 'stopped' if stop_requested else 'failed'
@@ -1129,6 +1132,17 @@ def queue_test_job(jid, target, label, batch, round_number, rounds):
     JOBS[jid] = job
 
 
+def start_batch_worker(entries):
+    try:
+        threading.Thread(target=run_batch,args=(entries,),daemon=True).start()
+    except Exception:
+        try:
+            finalize_batch([jid for jid, _ in entries], close_pending=True)
+        finally:
+            BATCH_RUNNING.clear()
+        raise
+
+
 def run_batch(entries):
     try:
         try:
@@ -1142,7 +1156,7 @@ def run_batch(entries):
         try:
             for jid, _ in entries:
                 shutil.rmtree(ROOT/'.runtime'/('login-source-'+jid),ignore_errors=True)
-            finalize_batch([jid for jid,_ in entries])
+            finalize_batch([jid for jid,_ in entries], close_pending=True)
         finally:
             BATCH_RUNNING.clear()
             cloud_memory.notify()
@@ -1319,9 +1333,10 @@ class Handler(BaseHTTPRequestHandler):
             try:return self.send_json(codebuddy_bridge.generation_status(self.path.rsplit('/',1)[-1]))
             except ValueError as error:return self.send_json({'error':str(error)},404)
         file_path=urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
-        target = ROOT / ('web/index.html' if file_path in ('/', '/index.html') else file_path.lstrip('/'))
+        root = ROOT.resolve()
+        target = root / ('web/index.html' if file_path in ('/', '/index.html') else file_path.lstrip('/'))
         target = target.resolve()
-        if (target != ROOT / 'web/index.html' and ROOT / 'reports' not in target.parents) or not target.is_file(): return self.send_error(404)
+        if (target != root / 'web/index.html' and root / 'reports' not in target.parents) or not target.is_file(): return self.send_error(404)
         self.send_response(200); self.send_header('Cache-Control', 'no-store'); self.send_header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' if target.suffix == '.xlsx' else 'image/jpeg' if target.suffix.lower() in ('.jpg','.jpeg') else 'image/png' if target.suffix == '.png' else 'application/json' if target.suffix == '.json' else 'text/plain; charset=utf-8' if target.suffix in ('.log', '.xml', '.md') else 'text/html; charset=utf-8'); self.end_headers(); self.wfile.write(target.read_bytes())
     def do_POST(self):
         if self.headers.get('Origin') not in (None, 'http://127.0.0.1:'+str(self.server.server_port)): return self.send_json({'error': '来源不允许'}, 403)
@@ -1443,6 +1458,8 @@ class Handler(BaseHTTPRequestHandler):
                     if not options.get('fingerprint') or options['fingerprint']!=hashlib.sha256(book['content']).hexdigest():raise ValueError('用例文件已变化或尚未预览，请重新读取用例')
                     book=excel_ai.apply(book,options)
                 preview=case_runner.preview(book,options)
+                issues=[row['id']+' '+row['reason'] for row in preview['cases'] if row['reason'].startswith('测试数据错误：')]
+                if issues:raise ValueError('请先修正测试数据，再启动任务。'+'；'.join(issues))
                 if not preview['selected']:raise ValueError('当前筛选没有手机用例')
                 if not preview['ready']:raise ValueError('当前没有可执行用例，请先完成 AI 步骤生成并确认有可执行结果；测试未启动')
                 cfg['case_book']=book
@@ -1579,7 +1596,7 @@ class Handler(BaseHTTPRequestHandler):
                     round_number = index // jobs_per_round + 1
                     queue_test_job(jid, target, label, batch, round_number, rounds)
                 BATCH_RUNNING.set()
-            threading.Thread(target=run_batch,args=([(jid,target) for jid,target,label in entries],),daemon=True).start()
+            start_batch_worker([(jid,target) for jid,target,label in entries])
             if cfg.get('case_book',{}).get('parsed_suite_id'):
                 try:
                     store=parsed_cases.Store(ROOT/'.runtime/parsed-case-library')

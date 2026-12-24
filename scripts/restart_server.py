@@ -36,5 +36,5 @@ for _ in range(40):
  if subprocess.run(['/usr/sbin/lsof','-t','-iTCP:8765','-sTCP:LISTEN'],capture_output=True).returncode:break
  time.sleep(.25)
 with (root/'server.log').open('ab') as log:
- p=subprocess.Popen(['/bin/zsh',str(root/'启动工具.command')],cwd=root,stdout=log,stderr=log,start_new_session=True)
+ p=subprocess.Popen(['/bin/zsh',str(root/'启动工具.command')],cwd=root,env=dict(os.environ,DEVICECHECK_NO_BROWSER='1'),stdout=log,stderr=log,start_new_session=True)
 print('Started wrapper',p.pid)

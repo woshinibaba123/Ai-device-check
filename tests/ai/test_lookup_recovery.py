@@ -15,7 +15,7 @@ class LookupRecoveryTests(unittest.TestCase):
         e=Device();e.nodes=[node('我的\nTab 4 of 4')]
         e.find=lambda *_: (_ for _ in ()).throw(TimeoutError('timeout'))
         with patch.object(op.automation,'parse_ui',side_effect=lambda _:e.nodes),patch.object(op.cancellation.Control,'sleep'),patch.object(op.visual_navigation,'tap',return_value={'model_calls':1}) as tap:
-            r=op.run(e,{'goal':'进入我的','share_page':True,'seconds':90,'max_actions':1})
+            r=op.run(e,{'goal':'进入我的','share_page':True,'seconds':90,'max_actions':1},ask=lambda *a,**kw:{'action':'blocked','reason':'页面未更新'})
         tap.assert_called_once()
         self.assertEqual(len(r['steps']),1)
         self.assertEqual(r['recoveries'][0]['action'],'lookup_timeout_visual_tap')

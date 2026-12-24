@@ -146,7 +146,7 @@ def annotate(book,results,destination):
                 if nr in actual:
                     result=actual[nr]
                     status=result.get('status','未执行')
-                    visible='pass' if result.get('result')=='pass' else 'blocked' if result.get('result') in ('blocked','skip') or status in ('待转换','执行受阻','前置条件不满足','前序阶段未通过','已跳过') else '未执行' if status in ('未执行','已停止') else 'fail'
+                    visible='未执行' if status=='已停止' else 'pass' if result.get('result')=='pass' else 'blocked' if result.get('result') in ('blocked','skip') or status in ('待转换','执行受阻','前置条件不满足','前序阶段未通过','已跳过') else '未执行' if status in ('未执行','已停止') else 'fail'
                     for field,value in (('result_column',visible),('evidence_column',result.get('reason','')+'\n'+'; '.join(result.get('screenshots',[])))):
                         if not sheet.get(field):continue
                         addr=column(sheet[field])+str(nr)

@@ -50,9 +50,19 @@ def update(identifier,**values):
     with LOCK:
         TASKS[identifier].update(values)
         value=copy.deepcopy(TASKS[identifier])
-    folder=ROOT/'.runtime/language-pipelines';folder.mkdir(parents=True,exist_ok=True)
-    # Status and plan identifiers only. Credentials/configuration never enter this file.
-    (folder/(identifier+'.json')).write_text(json.dumps(value,ensure_ascii=False,indent=2))
+        value.pop("history_error",None)
+        folder=ROOT/'.runtime/language-pipelines'
+        path=folder/(identifier+'.json')
+        temporary=path.with_suffix('.'+uuid.uuid4().hex+'.tmp')
+        try:
+            folder.mkdir(parents=True,exist_ok=True)
+            temporary.write_text(json.dumps(value,ensure_ascii=False,indent=2),encoding='utf-8')
+            temporary.replace(path)
+            TASKS[identifier].pop('history_error',None)
+        except OSError:
+            TASKS[identifier]['history_error']='任务状态保存失败，重启后历史记录可能不完整'
+            try:temporary.unlink(missing_ok=True)
+            except OSError:pass
 
 
 def group_selection(book,options,languages):
@@ -79,23 +89,22 @@ def start(cfg,api):
     if options.get('plans'):raise ValueError('语言接力生成前请清空手动步骤配置')
     groups=group_selection(book,options,execution.get('languages',{}))
     if codebuddy_bridge.status()['busy']:raise ValueError('已有 AI 任务，请等待本轮完成后再启动语言接力')
+    cache=codebuddy_bridge.ExcelSourceContext()
     identifier=uuid.uuid4().hex
+    stop=threading.Event();condition=threading.Condition();ready=[];done=threading.Event()
     with LOCK:
         if active():raise ValueError('已有语言接力任务正在运行')
         TASKS[identifier]={'id':identifier,'status':'running','label':'准备按语言生成并测试','groups':groups,'call_acceptance':options.get('call_acceptance','full'),'stop_requested':False,'started':time.strftime('%Y-%m-%d %H:%M:%S')}
-    stop=threading.Event();condition=threading.Condition();ready=[];done=threading.Event()
-    # Runtime-only controls, deliberately kept outside public/persisted status.
-    CONTROLS[identifier]=(stop,condition)
-    update(identifier)
+        CONTROLS[identifier]=(stop,condition)
+        update(identifier)
     previous=cfg.get('build_cache_from')
-    if previous and re.fullmatch(r'[a-f0-9]{32}',previous):
+    if isinstance(previous,str) and re.fullmatch(r'[a-f0-9]{32}',previous):
         source=ROOT/'.runtime/pipeline-builds'/previous;target=ROOT/'.runtime/pipeline-builds'/identifier
         if all((source/name).is_file() and not (source/name).is_symlink() for name in ('metadata.json','app-debug.apk')):
             try:
                 target.mkdir(parents=True,exist_ok=True)
                 for name in ('metadata.json','app-debug.apk'):shutil.copyfile(source/name,target/name)
             except OSError:shutil.rmtree(target,ignore_errors=True)
-    cache=codebuddy_bridge.ExcelSourceContext()
 
     def save_report():
         if book.get('content'):
@@ -170,6 +179,9 @@ def start(cfg,api):
                     if all(j['status'] not in ('running','queued') for j in jobs):
                         change(n,state='stopped' if stop.is_set() else 'completed',results=report.get('counts',{}));break
                     stop.wait(1) if not stop.is_set() else time.sleep(1)
+            with LOCK:
+                if identifier not in CONTROLS:
+                    return
             # A running AI request may take time to return; wait before releasing reservation.
             done.wait()
             with LOCK:
@@ -177,18 +189,29 @@ def start(cfg,api):
                     if group['state'] in ('pending','generating','ready','queued'):group['state']='stopped'
                 failed=any(g['state'] in ('failed','blocked') or any(g.get('results',{}).get(k,0) for k in ('failed','blocked','review')) for g in groups)
             save_report()
-            update(identifier,status='stopped' if stop.is_set() else ('review' if failed else 'done'),label='已停止语言接力' if stop.is_set() else '所有语言已处理；请查看逐语言结果',finished=time.strftime('%Y-%m-%d %H:%M:%S'))
+            with LOCK:
+                update(identifier,status='stopped' if stop.is_set() else ('review' if failed else 'done'),label='已停止语言接力' if stop.is_set() else '所有语言已处理；请查看逐语言结果',finished=time.strftime('%Y-%m-%d %H:%M:%S'))
         except Exception as error:
             stop.set();done.wait()
             save_report()
             update(identifier,status='failed',label=safe_error(error))
         finally:
-            CONTROLS.pop(identifier,None)
+            with LOCK:CONTROLS.pop(identifier,None)
             execution.clear()
             cfg.clear()
 
-    threading.Thread(target=producer,daemon=True).start()
-    threading.Thread(target=consumer,daemon=True).start()
+    # Start the waiting consumer first so a failed launch cannot leave a producer running.
+    try:
+        threading.Thread(target=consumer,daemon=True).start()
+        threading.Thread(target=producer,daemon=True).start()
+    except Exception:
+        with LOCK:
+            stop.set()
+            done.set()
+            update(identifier,status='failed',label='语言接力线程启动失败')
+            CONTROLS.pop(identifier,None)
+        with condition:condition.notify_all()
+        raise
     return {'id':identifier,'groups':len(groups)}
 
 
@@ -198,9 +221,12 @@ CONTROLS={}
 
 
 def stop(identifier):
-    if not owns(identifier):raise ValueError('语言接力任务不存在或已结束')
-    event,condition=CONTROLS[identifier];event.set()
-    update(identifier,status='stopping',stop_requested=True,label='正在停止生成与测试，保留已有计划和报告')
+    with LOCK:
+        if not owns(identifier) or identifier not in CONTROLS:
+            raise ValueError('语言接力任务不存在或已结束')
+        event,condition=CONTROLS[identifier]
+        update(identifier,status='stopping',stop_requested=True,label='正在停止生成与测试，保留已有计划和报告')
+        event.set()
     with condition:condition.notify_all()
     return {'ok':True}
 

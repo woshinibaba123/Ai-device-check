@@ -4,6 +4,7 @@ import functools
 import time
 
 recorder = ContextVar('devicecheck_recorder', default=None)
+native_step_target = ContextVar('devicecheck_native_step_target', default=None)
 settled_source_readonly = ContextVar('settled_source_readonly', default=False)
 settled_source_previous_signature = ContextVar('settled_source_previous_signature', default=None)
 settled_source_reason = ContextVar('settled_source_reason', default='exploration')

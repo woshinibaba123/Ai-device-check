@@ -21,6 +21,19 @@ class PasswordResetTests(unittest.TestCase):
 class JpegResponseTests(unittest.TestCase):
     def test_report_jpeg_is_served_as_image(self):
         import app,threading,urllib.request
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        from unittest.mock import patch
+        from PIL import Image
+        tmp=TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root=Path(tmp.name)
+        folder=root/'reports'/'50cb70b0ba47'
+        folder.mkdir(parents=True)
+        Image.new('RGB',(2,2)).save(folder/'blank-transition-2.jpg')
+        data_root=patch.object(app,'ROOT',root)
+        data_root.start()
+        self.addCleanup(data_root.stop)
         server=app.ThreadingHTTPServer(('127.0.0.1',0),app.Handler)
         thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
         try:
