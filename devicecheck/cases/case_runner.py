@@ -1018,7 +1018,10 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
         if module_accounts:result['module']=case['module']
         result['verification_level']='ui_and_api' if case.get('plan') and any(s['action'] in ('save','dispatch','web_save') for s in case['plan']['steps']) else 'ui'
         result['evidence_policy']=options.get('evidence_policy','screenshots')
-        if stopped():result.update(result='skip',status='已停止',reason='用户停止，未执行用例')
+        driver_failure = getattr(explorer, 'driver_failure', None)
+        if isinstance(driver_failure, str) and driver_failure:
+            result.update(result='blocked',status='未执行',reason=driver_failure)
+        elif stopped():result.update(result='skip',status='已停止',reason='用户停止，未执行用例')
         elif getattr(explorer,'webview_context_failure',None):
             result.update(result='blocked',status='未执行',reason=explorer.webview_context_failure)
         elif time.monotonic()>=budget_deadline:result.update(status='未执行',reason='达到用例批次时间上限')
@@ -1943,6 +1946,9 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                     if proof:result['screenshots'].append(proof)
                 except Exception:pass
         if auth['active']:result['evidence_policy']='登录测试保存动作与断言结果，登录页截图均脱敏'
+        failure = getattr(explorer, 'driver_failure', None)
+        if isinstance(failure, str) and failure and not driver_failure:
+            result.update(result='blocked',status='执行受阻',reason=failure)
         case_outcomes.classify(result)
         results.append(result)
         log('用例结果 '+case['id']+'：'+result['result']+' / '+result['status']+' · '+result['reason'])

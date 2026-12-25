@@ -109,10 +109,12 @@ class WindowsSessionTests(unittest.TestCase):
 
         for host in ('win32', 'darwin'):
             sessions = iter(['old','new'])
+            timeouts = []
             paths = []
             def transport(method,path,data=None):
                 paths.append((method,path))
                 if path == '/session':
+                    timeouts.append(data['capabilities']['alwaysMatch']['appium:uiautomator2ServerReadTimeout'])
                     return {'sessionId':next(sessions)}
                 if path == '/session/old/source':
                     raise RuntimeError('socket hang up')
@@ -130,10 +132,83 @@ class WindowsSessionTests(unittest.TestCase):
                                          'screenshot_policy':'all','steps':[{'action':'screenshot'}]})
                 if host == 'win32':
                     self.assertEqual(job['status'],'passed',job['logs'])
+                    self.assertEqual(timeouts,[10000,10000])
+                    timing = job['uia_timings']
+                    self.assertEqual(timing['recovered'],1)
+                    self.assertEqual(timing['total_ms'],sum(timing[k] for k in
+                        ('source_ms','failed_read_ms','recovery_ms','cleanup_ms','other_ms')))
                     self.assertIn(('DELETE','/session/old'),paths)
                     self.assertIn(('GET','/session/new/screenshot'),paths)
                     self.assertEqual(cleanup.call_args.args,('DELETE','/session/new'))
                 else:
                     self.assertEqual(job['status'],'failed')
+                    self.assertEqual(timeouts,[30000])
+                    self.assertNotIn('uia_timings',job)
                     self.assertEqual(paths.count(('POST','/session')),1)
                     self.assertEqual(cleanup.call_args.args,('DELETE','/session/old'))
+
+    def test_three_separated_stalls_and_exclusive_timing(self):
+        from unittest.mock import patch
+        now = [0]
+        def transport(method,path,data=None):
+            if method == 'DELETE':
+                now[0] += 1
+                return
+            if self.session.recovering:
+                now[0] += 8
+                return '<fresh/>'
+            if self.stall:
+                now[0] += 10
+                raise RuntimeError('timeout of 10000ms exceeded')
+            now[0] += .1
+            return '<tree/>'
+        self.request.side_effect = transport
+        with patch.object(win.time,'monotonic',lambda:now[0]):
+            for _ in range(3):
+                self.stall = True
+                self.assertEqual(self.e.source(),'<fresh/>')
+                self.stall = False
+                for _ in range(5):
+                    self.assertEqual(self.e.source(),'<tree/>')
+        self.assertEqual(self.session.metrics,dict(source_ms=1500,failed_read_ms=60000,
+                         read_failures=6,recovery_ms=27000,rebuilds=3,recovered=3))
+        self.fail.assert_not_called()
+
+    def test_release_must_finish_before_new_session(self):
+        events = Mock()
+        events.attach_mock(self.adb,'adb')
+        events.attach_mock(self.request,'request')
+        self.request.side_effect = [RuntimeError('socket hang up'),RuntimeError('Appium 请求超时')]
+        with self.assertRaisesRegex(RuntimeError,'释放旧会话'):
+            self.e.source()
+        self.assertEqual(events.mock_calls[-2:],[
+            call.adb(['shell','am','force-stop',win.SERVERS[1]]),
+            call.request('DELETE','/session/old')])
+        self.create.assert_not_called()
+
+    def test_location_check_is_read_only(self):
+        for response,expected in [({'ok':True,'output':'MOCK_LOCATION: allow'},'allowed'),
+                                  ({'ok':False},'unknown'),({'ok':True,'output':'No operations.'},'not_confirmed')]:
+            adb = Mock(return_value=response)
+            self.assertEqual(win.check_location(adb,Mock()),expected)
+            adb.assert_called_once_with(['shell','appops','get','io.appium.settings','android:mock_location'])
+
+    def test_driver_failure_is_not_user_stop(self):
+        from devicecheck.cases import case_runner
+        import json
+        cases = [dict(id=f'S:{i}',sheet='S',row=i,title='A',group='首页',priority='P0',
+                      precondition='已登录',mobile=True,steps='explicit',expected='explicit',
+                      plan_text=json.dumps({'steps':[{'action':'assert','value':'Ready'}]})) for i in (2,3)]
+        def stop(*args,**kwargs):
+            self.e.driver_failure = '设备断开，请检查 USB'
+            raise RuntimeError(self.e.driver_failure)
+        self.e.settled_source = stop
+        self.e.source = stop
+        self.e.app_package = 'com.example'
+        logs = []
+        rows = case_runner.run(self.e,{'cases':cases},{},logs.append,Mock(),Mock(),
+                               lambda:bool(getattr(self.e,'driver_failure',None)),Mock())
+        self.assertEqual([(r['result'],r['status']) for r in rows],
+                         [('blocked','执行受阻'),('blocked','未执行')])
+        self.assertTrue(all(r['reason']==self.e.driver_failure for r in rows))
+        self.assertNotIn('用户停止',''.join(logs))

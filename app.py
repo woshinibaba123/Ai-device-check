@@ -149,9 +149,9 @@ def local_emulator_proxy():
         except ValueError:continue
     return ''
 
-def command(args):
+def command(args, *, timeout=25):
     try:
-        p = getattr(CONTEXT, 'control', cancellation.Control()).run(args, capture_output=True, text=True, timeout=25)
+        p = getattr(CONTEXT, 'control', cancellation.Control()).run(args, capture_output=True, text=True, timeout=timeout)
         return {'ok': p.returncode == 0, 'output': (p.stdout + p.stderr).strip()}
     except cancellation.Cancelled: raise
     except Exception as e:
@@ -298,7 +298,7 @@ def run_job(jid, cfg):
     CONTEXT.context_timeout=None
     monitor=None
     job['screenshot_policy']=cfg.get('screenshot_policy','anomalies_only')
-    control = cancellation.Control(lambda: job.get('stop_requested', False))
+    control = cancellation.Control(lambda: job.get('stop_requested', False) or job.get('watchdog_timeout', False))
     CONTEXT.control = control
     folder = ROOT / 'reports' / jid
     folder.mkdir(parents=True)
@@ -308,6 +308,7 @@ def run_job(jid, cfg):
         import hashlib
         job['case_source']={'path':cfg['case_book']['path'],'sha256':hashlib.sha256(cfg['case_book']['content']).hexdigest(),'sheet':cfg.get('cases',{}).get('sheet',''),'priority':cfg.get('cases',{}).get('priority','')}
     sid = None
+    job_clock = time.monotonic()
     session_request = request
     def execution_stopped():
         return bool(job.get("stop_requested") or job.get("uia_failure"))
@@ -658,21 +659,37 @@ def run_job(jid, cfg):
             def start(options):
                 return session_startup.create(options, request, command, android_tools()[0] if platform=='Android' else None, log)
             windows_android = windows_uia.enabled(sys.platform, platform)
+            def device_command(args):
+                probe = args[:2] in (['shell','ps'], ['shell','appops'])
+                return command([adb, '-s', device] + args, timeout=2 if probe else 8)
+            def prepare_android_launch(package):
+                def shell(args):
+                    return command([adb, '-s', device, 'shell'] + args)
+                if session_startup.dismiss_orphan_picker(package, shell, log):
+                    session_startup.launch_after_picker(package, shell)
+            if (platform == 'Android' and caps.get('appium:appPackage')
+                    and caps.get('appium:autoLaunch', True)):
+                prepare_android_launch(caps['appium:appPackage'])
             if windows_android:
                 windows_uia.log_environment(ROOT, log)
-                def device_command(args):
-                    return command([adb, '-s', device] + args)
+                if not cfg.get('ai_live') and not device.startswith('emulator-'):
+                    caps['appium:uiautomator2ServerReadTimeout'] = 10000
+                    log('Windows 真机 UiAutomator2 代理响应上限为 10 秒。')
                 def start_windows(options):
                     return windows_uia.create_session(start, options, device_command, log)
                 session = start_windows(caps)
             else:
                 session = start(caps)
         except RuntimeError as error:
+            if platform == 'Android' and 'Cannot start the ' in str(error) and 'never started' in str(error):
+                raise RuntimeError('启动失败，未等到被测 App 的主页面。请检查手机前台是否停留在系统选择器或其他应用。') from error
             if not real_ios:
                 raise
             raise RuntimeError('iOS 真机会话启动失败。请确认手机已解锁、信任此 Mac、开启开发者模式，'
                                '并检查 Xcode 的 WDA 签名与被测 App Bundle ID。驱动返回：'+str(error)) from error
         sid = session['sessionId']
+        if windows_android and not device.startswith('emulator-'):
+            job['mock_location_permission'] = windows_uia.check_location(device_command, log)
         tree_settings=compact_tree_settings(cfg.get('compact_ui_tree',False))
         if platform=='Android' and tree_settings:
             session_request('POST',f'/session/{sid}/appium/settings',{'settings':tree_settings})
@@ -709,6 +726,9 @@ def run_job(jid, cfg):
             started=time.monotonic()
             log(f'Appium 请求开始 id={request_id} {method} {endpoint}')
             try:
+                if (platform == 'Android' and method == 'POST' and path.endswith('/appium/device/activate_app')
+                        and bundle and (data or {}).get('appId') == bundle):
+                    prepare_android_launch(bundle)
                 value=recorder.call(run_events.operation(method,path),lambda:session_request(method,path,data))
             except Exception as error:
                 if isinstance(error,hybrid_webview.WebViewContextTimeout):
@@ -727,7 +747,13 @@ def run_job(jid, cfg):
 
         if platform=='Android':
             explorer.native_health_probe=lambda:uia_health.blocked(android_tools()[0],device)
-        if windows_android and not cfg.get('ai_live'):
+        watch_freezer = (platform == 'Android' and sys.platform in ('darwin','win32')
+                         and not device.startswith('emulator-'))
+        windows_recovery = windows_android and not cfg.get('ai_live')
+        if watch_freezer or windows_recovery:
+            guard = uia_health.FreezeGuard(adb, device, log, execution_stopped) if watch_freezer else None
+            if guard:
+                explorer.native_health_probe = guard.visual_blocked
             def bind_session(new_sid):
                 nonlocal sid
                 sid = explorer.sid = new_sid
@@ -735,12 +761,14 @@ def run_job(jid, cfg):
                 if tree_settings:
                     request('POST', explorer.base + '/appium/settings', {'settings': tree_settings})
             def recovery_failed(message):
-                job['uia_failure'] = automation.redact(message, secrets)
+                job['uia_failure'] = explorer.driver_failure = automation.redact(message, secrets)
                 log(message)
             session_request = windows_uia.NativeSession(
-                sid, caps, request, start_windows, device_command, bind_session,
+                sid, caps, request, start_windows if windows_android else start, device_command, bind_session,
                 lambda: execution_stopped() or CONTEXT.context_timeout is not None or job.get('status') != 'running',
-                recovery_failed, log)
+                recovery_failed, log, guard=guard, freeze_only=not windows_recovery)
+            if windows_recovery:
+                job['uia_timings'] = session_request.metrics
         def watchdog():
             # Appium 驱动在个别 WebView 上可能死锁，指令只能靠 socket 超时逐个失败。
             # 连续 7 分钟既无指令返回也无日志，就自动停止任务，避免无限卡住。
@@ -748,7 +776,11 @@ def run_job(jid, cfg):
                 if watchdog_done.wait(20) or job.get('status')!='running' or job.get('stop_requested'):
                     return
                 if time.monotonic()-last_progress[0]>420:
-                    job['stop_requested']=True
+                    if windows_android:
+                        job['uia_failure'] = explorer.driver_failure = 'Windows 自动化连续 7 分钟无进展，看门狗已停止本轮。'
+                        job['watchdog_timeout'] = True
+                    else:
+                        job['stop_requested']=True
                     log('看门狗：连续 7 分钟无任何指令进展，自动停止任务以便复核。')
                     break
         threading.Thread(target=watchdog,daemon=True).start()
@@ -1055,9 +1087,17 @@ def run_job(jid, cfg):
             except Exception as error:log('用例 Excel 导出失败：'+str(error))
         if job.get('stop_requested'):
             job['status'] = 'stopped'
+        if isinstance(session_request, windows_uia.NativeSession) and session_request.guard:
+            stats = session_request.guard.stats
+            if stats['freezes']:
+                job['uia_freeze'] = stats.copy()
+                job['uia_timings'] = session_request.metrics
+        cleanup_clock = time.monotonic()
         if sid:
-            try: raw_request('DELETE', f'/session/{sid}', timeout=5 if CONTEXT.context_timeout else 90)
+            try: raw_request('DELETE', f'/session/{sid}', timeout=5 if CONTEXT.context_timeout or job.get('uia_failure') else 90)
             except Exception as e: log('会话清理失败: ' + str(e))
+        if 'uia_timings' in job:
+            job['uia_timings']['cleanup_ms'] = round((time.monotonic()-cleanup_clock)*1000)
         CONTEXT.context_timeout=None
         if owned_process and (owned_avd or job.get('stop_requested')):
             try:
@@ -1071,6 +1111,21 @@ def run_job(jid, cfg):
         if owned_avd:
             try: matrix.cleanup(*owned_avd)
             except Exception as e: log('模拟器文件清理失败：'+str(e))
+        if 'uia_timings' in job:
+            timing = job['uia_timings']
+            timing['total_ms'] = round((time.monotonic()-job_clock)*1000)
+            timing['other_ms'] = max(0, timing['total_ms'] - sum(timing[k] for k in
+                ('source_ms','failed_read_ms','recovery_ms','cleanup_ms')))
+            job['uia_summary'] = (
+                f"控件树读取 {timing['source_ms']/1000:.1f} 秒，失败等待 {timing['failed_read_ms']/1000:.1f} 秒"
+                f"（{timing['read_failures']} 次），恢复 {timing['recovery_ms']/1000:.1f} 秒"
+                f"（成功 {timing['recovered']}/{timing['rebuilds']} 次），清理 {timing['cleanup_ms']/1000:.1f} 秒，"
+                f"其他准备和执行 {timing['other_ms']/1000:.1f} 秒")
+            if job.get('uia_freeze'):
+                stats = job['uia_freeze']
+                job['uia_summary'] += (f"，冻结 {stats['freezes']} 次，确认解冻 {stats['thawed']} 次，"
+                                       f"唤醒耗时 {stats['wake_ms']/1000:.2f} 秒（已包含在请求耗时中）")
+            log('Android 驱动耗时统计：' + job['uia_summary'])
         job['finished'] = time.strftime('%Y-%m-%d %H:%M:%S')
         # 汇总缺少可访问性标识的控件清单，供 App 侧补充 Semantics/contentDescription。
         missing={}

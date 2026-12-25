@@ -29,6 +29,7 @@ def build(job, root, output):
     text('平台：'+job.get('platform','未知')+'    任务：'+job.get('id',''))
     text('状态：'+{'passed':'已完成配置范围','review':'待复核','failed':'失败','blocked':'受阻','stopped':'已停止'}.get(job.get('status'),job.get('status','未知')))
     text('开始：'+job.get('started','')+'    结束：'+job.get('finished',''))
+    if job.get('uia_summary'):text('Android 驱动耗时统计（含自动化等待） '+job['uia_summary'])
     diagnostics=job.get('diagnostics') or {}
     operator=job.get('ai_operator') or {}
     text('异常记录',True)
@@ -46,6 +47,7 @@ def build(job, root, output):
     for url in job.get('screenshots',[]):
         if re.search(r'failure|failed|error|blocked|/999[.]',url,re.I):screenshots.setdefault(url,'异常现场（历史记录未提供页面标识）')
     abnormal_logs=[str(line) for line in job.get('logs',[]) if ERROR_LOG.search(str(line)) and not re.search(r'无异常|无错误|未发现异常|仅.*异常|异常.*截图|响应上限|未命中|无需',str(line))]
+    if job.get('uia_failure'):abnormal_logs.insert(0,job['uia_failure'])
     for line in dict.fromkeys(abnormal_logs):text(line,error=True)
     if not issues and not abnormal_logs:text('未记录到异常；不代表所有业务检查均已通过。')
     if operator.get('termination_detail'):text('执行结束原因：'+str(operator['termination_detail']),error=True)
