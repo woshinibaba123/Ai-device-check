@@ -258,7 +258,7 @@ class Explorer:
             return login and key.startswith('login-')
         if action.startswith('next_'):
             return (action.endswith('_assert') or node['clickable']) and not any(
-                n['secure'] or (n['editable'] and not login) for n in nodes)
+                n['secure'] or (n['editable'] and not login and not n['id']) for n in nodes)
         if (login and key in ('login-account','login-switch-mode','login-settings')
                 and any(n['package']==package and n['id']=='login-account' and n['editable']
                         and not n['secure'] for n in nodes)):
@@ -288,6 +288,14 @@ class Explorer:
             candidate=None
             target=runtime_metrics.native_step_target.get()
             predicted=target and target[2].startswith('next_')
+            field_check=target and target[2]=='field_value'
+            recovery=phase in ('login_recovery','case_start_recovery')
+            reader=getattr(self,'route_reader',None)
+            frame=None
+            if phase=='case_navigation' and isinstance(reader,source_navigation.RouteReader):
+                frame=reader.frame_token()
+            frame_wakeup=False
+            field_ready=False
             channel='native'
             prediction_hit=False
             fallback=''
@@ -304,7 +312,7 @@ class Explorer:
                 channel='webview' if web else 'login' if account or (target and target[1]) else 'native'
                 loading=any('ProgressBar' in n['kind'] or 'ActivityIndicator' in n['kind'] or re.fullmatch(r'loading[. …]*|加载中[. …]*',n['label'],re.I) for n in nodes)
                 interactive=page_ready(nodes)
-                if (target and not predicted and (reads==1 or target[2]=='expect_new' or phase=='native_locator_retry') and android and interactive and not loading
+                if (target and not predicted and not field_check and (reads==1 or target[2]=='expect_new' or phase=='native_locator_retry') and android and interactive and not loading
                         and self._native_target_ready(source,nodes,target)):
                     reason='native_target_ready'
                     fallback=''
@@ -318,15 +326,26 @@ class Explorer:
                 same_verified_tree=fast and reads==1 and current==verified_signature
                 # Start a fresh stability window whenever the XML changes.
                 # Only complete snapshots from the foreground app can use it
-                # after a transition. Recovery retains its original thresholds.
+                # after a transition. Never carry recovery XML into the next action.
                 package=getattr(self,'app_package','')
                 owned=bool(package and any(n['package']==package for n in nodes))
-                if not android or phase not in ('before_step','case_navigation','after_h5_step'):
+                fields=[n for n in nodes if n['editable']]
+                secure=any(n['secure'] for n in nodes)
+                known_form=bool(owned and fields and not secure and not web
+                                and all(n['package']==package and n['id'] for n in fields)
+                                and len({n['id'] for n in fields})==len(fields))
+                if field_check:
+                    matches=[n for n in fields if n['id']==target[0]]
+                    field_ready=bool(known_form and len(matches)==1 and target[3](matches[0]))
+                if not android or (not recovery and phase not in ('before_step','case_navigation','after_h5_step')):
                     fallback='standard_phase'
+                elif recovery and (not owned or web):
+                    fallback='recovery_unverified'
                 elif loading or not interactive or startup_screen(nodes):
                     fallback='loading_or_unready'
-                elif any(n['secure'] for n in nodes) or (
-                        not web and not account and any(n['editable'] for n in nodes)):
+                elif field_check and not field_ready:
+                    fallback='field_pending'
+                elif secure or (not web and not account and fields and not known_form):
                     fallback='protected_form'
                 elif popup_handler.modal_present(nodes) or popup_handler.close_target(nodes)[0] or popup_handler.permission_target(nodes,False)[0]:
                     fallback='dialog'
@@ -353,7 +372,10 @@ class Explorer:
                     candidate=(source,time.monotonic())
                 else:
                     candidate=None
-                if not loading and interactive and (same_verified_tree or stable>=(1 if fast else 2)):
+                # signature() deliberately ignores field text. Give a pending
+                # asynchronous edit one additional read before normal fallback.
+                pending_edit=field_check and fallback=='field_pending' and reads<=3
+                if not pending_edit and not loading and interactive and (same_verified_tree or stable>=(1 if fast else 2)):
                     reason="verified_snapshot" if same_verified_tree else "stable"
                     return self._note_route(source)
                 if (runtime_metrics.settled_source_reason.get()=='case_start_recovery' and
@@ -375,6 +397,21 @@ class Explorer:
                 if candidate and owned:
                     # Budget the next XML fetch using the last observed latency.
                     delay=max(.1,.46-(time.monotonic()-candidate[1])-read_duration)
+                elif frame and not frame_wakeup and fallback in ('loading_or_unready','prediction_unconfirmed'):
+                    # Spend the polling interval looking for a new Flutter frame.
+                    # A frame only wakes a fresh native read, never an assertion.
+                    until=min(deadline,time.monotonic()+delay)
+                    for _ in range(3):
+                        if self.stopped() or time.monotonic()>=until:break
+                        reader.read()
+                        current_frame=reader.frame_token()
+                        if current_frame and current_frame!=frame:
+                            frame_wakeup=True
+                            break
+                        interval=max(0,min(.08,until-time.monotonic()))
+                        self.wait_for_read(interval)
+                        wait_ms+=interval*1000
+                    delay=0 if frame_wakeup else max(0,until-time.monotonic())
                 wait_ms+=delay*1000
                 self.wait_for_read(delay)
                 if self.stopped():break
@@ -393,6 +430,7 @@ class Explorer:
                               call_reason=phase,channel=channel,wait_ms=round(wait_ms,1),
                               target_kind=target[2] if target else None,
                               prediction_hit=prediction_hit,
+                              frame_wakeup=frame_wakeup,field_ready=field_ready,
                               fallback=fallback or ('stability_threshold' if reason=='stable' else ''))
 
     def find(self, selector):
@@ -459,7 +497,7 @@ class Explorer:
         except Exception:
             pass
 
-    def type(self,eid,text,node=None):
+    def type(self,eid,text,node=None,*,verify_after=False):
         self.native_context()
         if self.platform=='Android' and node and node.get('bounds'):
             # Set the fresh accessibility element directly. mobile: type uses
@@ -503,7 +541,7 @@ class Explorer:
                     raise LoginBlocked('聚焦后输入框定位失效，刷新后仍未找到，未写入') from retry
             sent=self.call('POST',self.base+'/execute/sync',{'script':'mobile: replaceElementValue','args':[{'elementId':fresh,'text':text}]})
             if sent is False:raise LoginBlocked('原生输入服务未接受文本，未继续提交。')
-            time.sleep(.5)
+            if not verify_after:time.sleep(.5)
             return
         self.call('POST',self.base+'/element/'+eid+'/clear',{})
         self.call('POST',self.base+'/element/'+eid+'/value',{'text':text})

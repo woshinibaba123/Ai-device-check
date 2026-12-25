@@ -7,7 +7,7 @@ from copy import deepcopy
 import json, os, re, shutil, subprocess, sys, threading, time, uuid, urllib.request, urllib.error, urllib.parse
 from devicecheck.runtime import cancellation
 from devicecheck.runtime import runtime_health
-from devicecheck.devices import session_startup
+from devicecheck.devices import session_startup, windows_uia
 import importlib
 from devicecheck.automation import popup_handler
 from devicecheck.automation import source_navigation
@@ -308,6 +308,9 @@ def run_job(jid, cfg):
         import hashlib
         job['case_source']={'path':cfg['case_book']['path'],'sha256':hashlib.sha256(cfg['case_book']['content']).hexdigest(),'sheet':cfg.get('cases',{}).get('sheet',''),'priority':cfg.get('cases',{}).get('priority','')}
     sid = None
+    session_request = request
+    def execution_stopped():
+        return bool(job.get("stop_requested") or job.get("uia_failure"))
     login_cfg = cfg.get('login', {})
     secrets = [cfg['module_parameters'][s['parameter']] for s in cfg.get('module_script',{}).get('steps',[]) if s['action']=='input'] + [login_cfg.get('account',''), login_cfg.get('password','')]+form_runner.values(cfg.get('explore',{}).get('form',{}))
     secrets.extend(value for spec in cfg.get('account_logins',{}).values()
@@ -331,7 +334,7 @@ def run_job(jid, cfg):
     route_reader = None
     def shot(index, source=None, *, login_evidence=False):
         if not capture_allowed or (getattr(explorer,'auth_case_active',False) and not login_evidence):return False
-        source = source or request('GET', f'/session/{sid}/source')
+        source = source or session_request('GET', f'/session/{sid}/source')
         nodes = automation.parse_ui(source)
         route = route_reader.read() if route_reader else ''
         login_route=bool(re.match(r'^/(?:login|staffLogin)(?:/|$)',route or ''))
@@ -349,13 +352,13 @@ def run_job(jid, cfg):
         if page_key in captured_pages:return False
         if platform=='Android' and cfg.get('compact_ui_tree'):
             data=capture_android_png(android_tools()[0],device,lambda args:control.call(lambda:subprocess.run(args,capture_output=True,timeout=15,check=True,**host_runtime.background_process_options())))
-        else:data = base64.b64decode(request('GET', f'/session/{sid}/screenshot'))
+        else:data = base64.b64decode(session_request('GET', f'/session/{sid}/screenshot'))
         if login_evidence:
             from devicecheck.reports.screenshot_privacy import mask
             try:
-                current=automation.parse_ui(request('GET',f'/session/{sid}/source'))
+                current=automation.parse_ui(session_request('GET',f'/session/{sid}/source'))
                 if automation.signature(current)!=automation.signature(nodes):return False
-                rect=request('GET',f'/session/{sid}/window/rect')
+                rect=session_request('GET',f'/session/{sid}/window/rect')
                 if not isinstance(rect,dict) or not rect.get('width') or not rect.get('height'):
                     return False
                 data=mask(data,nodes,explorer.secrets,rect,require_inputs=True)
@@ -652,7 +655,18 @@ def run_job(jid, cfg):
             log('AI 自动化驱动响应上限：15 秒；读取失败后使用视觉恢复，操作不自动重放。')
         log('连接本机 Appium，创建测试会话…')
         try:
-            session = session_startup.create(caps, request, command, android_tools()[0] if platform=='Android' else None, log)
+            def start(options):
+                return session_startup.create(options, request, command, android_tools()[0] if platform=='Android' else None, log)
+            windows_android = windows_uia.enabled(sys.platform, platform)
+            if windows_android:
+                windows_uia.log_environment(ROOT, log)
+                def device_command(args):
+                    return command([adb, '-s', device] + args)
+                def start_windows(options):
+                    return windows_uia.create_session(start, options, device_command, log)
+                session = start_windows(caps)
+            else:
+                session = start(caps)
         except RuntimeError as error:
             if not real_ios:
                 raise
@@ -661,12 +675,12 @@ def run_job(jid, cfg):
         sid = session['sessionId']
         tree_settings=compact_tree_settings(cfg.get('compact_ui_tree',False))
         if platform=='Android' and tree_settings:
-            request('POST',f'/session/{sid}/appium/settings',{'settings':tree_settings})
+            session_request('POST',f'/session/{sid}/appium/settings',{'settings':tree_settings})
             job['ui_tree_mode']='compact'
             log('真机压缩页面树已启用，限制快照深度并关闭空闲等待。')
         if platform=='Android':
             try:
-                actual_settings=request('GET',f'/session/{sid}/appium/settings')
+                actual_settings=session_request('GET',f'/session/{sid}/appium/settings')
                 if not isinstance(actual_settings,dict):raise RuntimeError('驱动设置响应不是对象')
                 job['uiautomator2_settings']={k:actual_settings.get(k) for k in ('waitForIdleTimeout','waitForSelectorTimeout','actionAcknowledgmentTimeout','snapshotMaxDepth','ignoreUnimportantViews','enableMultiWindows','enableTopmostWindowFromActivePackage')}
                 log('已读取设备端实际 UiAutomator2 设置：'+json.dumps(job['uiautomator2_settings'],ensure_ascii=False))
@@ -695,7 +709,7 @@ def run_job(jid, cfg):
             started=time.monotonic()
             log(f'Appium 请求开始 id={request_id} {method} {endpoint}')
             try:
-                value=recorder.call(run_events.operation(method,path),lambda:request(method,path,data))
+                value=recorder.call(run_events.operation(method,path),lambda:session_request(method,path,data))
             except Exception as error:
                 if isinstance(error,hybrid_webview.WebViewContextTimeout):
                     explorer.webview_context_failure=str(error)
@@ -704,7 +718,7 @@ def run_job(jid, cfg):
             log(f'Appium 请求完成 id={request_id} 耗时={time.monotonic()-started:.2f}s')
             if path.endswith('/source') and isinstance(value,str) and value.lstrip().startswith('<'):job['capabilities']['native_tree']='observed'
             return value
-        explorer = automation.Explorer(tracked_call,sid,platform,log,capture_state,lambda:job.get('stop_requested',False),secrets,
+        explorer = automation.Explorer(tracked_call,sid,platform,log,capture_state,execution_stopped,secrets,
             shell=(lambda args,d=device: command([android_tools()[0],'-s',d,'shell']+args)) if platform=='Android' else None)
         explorer.capture_login_page=lambda name:job['screenshots'][-1] if shot(name,login_evidence=True) else None
         explorer.wait_for_read=control.sleep
@@ -713,6 +727,20 @@ def run_job(jid, cfg):
 
         if platform=='Android':
             explorer.native_health_probe=lambda:uia_health.blocked(android_tools()[0],device)
+        if windows_android and not cfg.get('ai_live'):
+            def bind_session(new_sid):
+                nonlocal sid
+                sid = explorer.sid = new_sid
+                explorer.base = '/session/' + sid
+                if tree_settings:
+                    request('POST', explorer.base + '/appium/settings', {'settings': tree_settings})
+            def recovery_failed(message):
+                job['uia_failure'] = automation.redact(message, secrets)
+                log(message)
+            session_request = windows_uia.NativeSession(
+                sid, caps, request, start_windows, device_command, bind_session,
+                lambda: execution_stopped() or CONTEXT.context_timeout is not None or job.get('status') != 'running',
+                recovery_failed, log)
         def watchdog():
             # Appium 驱动在个别 WebView 上可能死锁，指令只能靠 socket 超时逐个失败。
             # 连续 7 分钟既无指令返回也无日志，就自动停止任务，避免无限卡住。
@@ -893,14 +921,14 @@ def run_job(jid, cfg):
             case_progress = checkpoints
             generation=cfg.get('ai_generation')
             if generation:
-                results=stream_case_run(explorer,generation,cfg,log,case_capture,case_progress,lambda:job.get('stop_requested',False),control.sleep)
+                results=stream_case_run(explorer,generation,cfg,log,case_capture,case_progress,execution_stopped,control.sleep)
                 job['generation_summary']=cfg['generation_summary']
                 job['case_source']['sha256']=hashlib.sha256(cfg['case_book']['content']).hexdigest()
                 case_progress(results)
                 log('边生成边执行结束：共记录 '+str(len(results))+' 条用例结果')
             else:
                 job['case_total']=len(case_runner.selected_cases(cfg['case_book'],cfg.get('cases',{})))
-                results=case_runner.run(explorer,cfg['case_book'],cfg.get('cases',{}),log,case_capture,case_progress,lambda:job.get('stop_requested',False),control.sleep)
+                results=case_runner.run(explorer,cfg['case_book'],cfg.get('cases',{}),log,case_capture,case_progress,execution_stopped,control.sleep)
             job['case_results']=results
             if auth_planned:job['login']=getattr(explorer,'login_result',job['login'])
             job['status']='stopped' if job.get('stop_requested') else 'failed' if any(r['result']=='fail' for r in results) else 'blocked' if any(r['result']=='blocked' for r in results) else 'review' if any(r['result']=='review' for r in results) else 'passed'
@@ -944,7 +972,7 @@ def run_job(jid, cfg):
             if cfg.get('module_script'):
                 started=time.monotonic()
                 try:
-                    evidence=module_scripts.perform(tracked_call,f'/session/{sid}',step,cfg.get('module_parameters',{}),control.sleep,lambda:job.get('stop_requested',False))
+                    evidence=module_scripts.perform(tracked_call,f'/session/{sid}',step,cfg.get('module_parameters',{}),control.sleep,execution_stopped)
                 except Exception:
                     job.setdefault('custom_step_results',[]).append({'step':i,'action':action,'status':'failed','elapsed_ms':round((time.monotonic()-started)*1000)})
                     raise
@@ -962,17 +990,17 @@ def run_job(jid, cfg):
                 if selector not in ('accessibility id', 'id', 'xpath', '-android uiautomator', '-ios predicate string','target'): raise ValueError('不支持的定位方式')
                 if selector=='target':eid=explorer.find(step)
                 else:
-                    element = request('POST', f'/session/{sid}/element', {'using': selector, 'value': step['value']})
+                    element = session_request('POST', f'/session/{sid}/element', {'using': selector, 'value': step['value']})
                     eid = element.get('element-6066-11e4-a52e-4f735466cecf') or element.get('ELEMENT')
-                if action == 'tap': request('POST', f'/session/{sid}/element/{eid}/click', {})
-                if action == 'input': request('POST', f'/session/{sid}/element/{eid}/value', {'text': step['text']})
+                if action == 'tap': session_request('POST', f'/session/{sid}/element/{eid}/click', {})
+                if action == 'input': session_request('POST', f'/session/{sid}/element/{eid}/value', {'text': step['text']})
             elif action == 'wait': control.sleep(min(max(float(step.get('seconds', 1)), 0), 30))
-            elif action == 'back': request('POST', f'/session/{sid}/back', {})
+            elif action == 'back': session_request('POST', f'/session/{sid}/back', {})
             elif action == 'swipe':
                 points = [int(step[k]) for k in ('x1', 'y1', 'x2', 'y2')]
-                request('POST', f'/session/{sid}/actions', {'actions': [{'type': 'pointer', 'id': 'finger', 'parameters': {'pointerType': 'touch'}, 'actions': [{'type': 'pointerMove', 'duration': 0, 'x': points[0], 'y': points[1]}, {'type': 'pointerDown', 'button': 0}, {'type': 'pointerMove', 'duration': 600, 'x': points[2], 'y': points[3]}, {'type': 'pointerUp', 'button': 0}]}]})
+                session_request('POST', f'/session/{sid}/actions', {'actions': [{'type': 'pointer', 'id': 'finger', 'parameters': {'pointerType': 'touch'}, 'actions': [{'type': 'pointerMove', 'duration': 0, 'x': points[0], 'y': points[1]}, {'type': 'pointerDown', 'button': 0}, {'type': 'pointerMove', 'duration': 600, 'x': points[2], 'y': points[3]}, {'type': 'pointerUp', 'button': 0}]}]})
             elif action != 'screenshot': raise ValueError('未知操作: ' + action)
-            source = request('GET', f'/session/{sid}/source')
+            source = session_request('GET', f'/session/{sid}/source')
             saved=shot(i,source)
             if saved and not popup_handler.debug_panel_open(automation.parse_ui(source)):
                 (folder / f'{i:03d}.xml').write_text(automation.scrub_xml(source,secrets), encoding='utf-8')
@@ -988,6 +1016,8 @@ def run_job(jid, cfg):
             except Exception: pass
     finally:
         watchdog_done.set()
+        if job.get('uia_failure') and not job.get('stop_requested'):
+            job.update(status='blocked', failure_category='tool_error', failure_reason=job['uia_failure'])
         if 'metrics_token' in locals():runtime_metrics.recorder.reset(metrics_token)
         if 'recorder' in locals():recorder.emit('run_finished',status=job.get('status'),failure_category=job.get('failure_category'))
         if explorer is not None and isinstance(getattr(explorer,'login_diagnostics',None),dict):
@@ -1009,7 +1039,12 @@ def run_job(jid, cfg):
             results=list(job.get('case_results',[]))
             seen={r['id'] for r in results}
             for case in case_runner.selected_cases(cfg['case_book'],cfg.get('cases',{})):
-                if case['id'] not in seen:results.append({'id':case['id'],'sheet':case['sheet'],'row':case['row'],'title':case['title'],'result':'fail','status':'已停止' if job.get('stop_requested') else '未执行','reason':'测试中断或登录/环境未就绪，未完成此用例','screenshots':[]})
+                if case['id'] in seen:
+                    continue
+                results.append({'id':case['id'],'sheet':case['sheet'],'row':case['row'],'title':case['title'],
+                                'result':'blocked' if job.get('uia_failure') else 'fail',
+                                'status':'已停止' if job.get('stop_requested') else '未执行',
+                                'reason':job.get('uia_failure') or '测试中断或登录/环境未就绪，未完成此用例','screenshots':[]})
             job['case_results']=results
             try:checkpoints.finish(results)
             except (OSError,TypeError,ValueError) as error:log('用例快照保存失败，保留增量记录：'+str(error))

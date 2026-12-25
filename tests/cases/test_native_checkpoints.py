@@ -10,6 +10,34 @@ def page(body):
 
 
 class NativeCheckpoints(unittest.TestCase):
+    def test_recovery_and_field_check_require_matching_snapshots(self):
+        account='<node package="com.example" class="android.widget.EditText" resource-id="login-account" text="{}"/>'
+        before=page(account.format(''))
+        after=page(account.format('updated'))
+        target=('login-account',True,'field_value',lambda field:runner.input_matches(field,'updated'))
+        for phase,expected,trees in [
+            ('login_recovery',None,[after,after]),
+            ('case_start_recovery',None,[before,after,after]),
+            ('case_navigation',target,[before,after,after]),
+            ('case_navigation',target,[before,before,before,before]),
+        ]:
+            with self.subTest(phase=phase,count=len(trees)):
+                explorer=Explorer(Mock(),'s','Android',Mock(),Mock())
+                explorer.app_package='com.example'
+                explorer.source=Mock(side_effect=trees)
+                clock=[0.]
+                explorer.wait_for_read=lambda seconds:clock.__setitem__(0,clock[0]+seconds)
+                reason=metrics.settled_source_reason.set(phase)
+                token=metrics.native_step_target.set(expected)
+                try:
+                    with patch('time.monotonic',lambda:clock[0]):
+                        self.assertEqual(explorer.settled_source(),trees[-1])
+                finally:
+                    metrics.native_step_target.reset(token)
+                    metrics.settled_source_reason.reset(reason)
+                self.assertEqual(explorer.source.call_count,len(trees))
+                self.assertGreaterEqual(clock[0],.45)
+
     def test_prediction_metrics_and_fallback_after_loading(self):
         button='<node package="com.example" clickable="true" text="详情"/>'
         login='<node package="com.example" class="android.widget.EditText" resource-id="login-account"/>'

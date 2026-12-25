@@ -21,7 +21,7 @@ def create(caps, request, command, adb, log):
     with _lock:
         warm = key is not None and key in _ready
     options = dict(caps)
-    if warm:
+    if warm and options.get('appium:skipDeviceInitialization') is not False:
         options['appium:skipDeviceInitialization'] = True
         log('设备本次开机已完成初始化，跳过重复初始化（保留驱动版本检查）。')
     started = time.monotonic()

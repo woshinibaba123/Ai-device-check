@@ -1597,6 +1597,7 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                             if not node or node['secure']:raise CaseBlocked('未定位到可验证的普通输入框')
                             if not input_matches(node,step['text']):raise AssertionError('输入框实际内容与测试值不一致')
                         api_result=None
+                        field_target=None
                         if action in ('tap','input','clear','input_local','input_secret','save','dispatch'):
                             if node is None:
                                 error_type=CaseEntryMissing if action=='tap' else CaseBlocked
@@ -1643,7 +1644,15 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                                 focus_first=((action!='clear' or step.get('value')=='staff-login-nickname' and node['editable']) and isinstance(explorer,automation.Explorer)
                                              and explorer.platform=='Android' and node.get('bounds'))
                                 eid=None if focus_first else explorer.find({'by':'xpath','value':node['path']})
-                                if action=='clear' and focus_first:
+                                if (action in ('input','input_local','clear') and step.get('by')=='id'
+                                        and focus_first and not observing and node['editable']
+                                        and node['id'] and node['id']==step.get('value')
+                                        and not any(n['secure'] or 'WebView' in n['kind'] for n in nodes)):
+                                    # Only a boolean match leaves the local readiness check.
+                                    field_target=(node['id'],auth['active'],'field_value',
+                                                  lambda field,value=text:input_matches(field,value))
+                                    explorer.type(eid,text,node,verify_after=True)
+                                elif action=='clear' and focus_first:
                                     explorer.type(None,'',node)
                                 elif action=='clear':explorer.call('POST',explorer.base+'/element/'+eid+'/clear',{})
                                 else:explorer.type(eid,text,node)
@@ -1670,7 +1679,7 @@ return {list:location.hash.split('?')[0]==='#/storeAddressManage',
                         ):
                             # A newly visible login field confirms a mode transition.
                             # The next assertion still checks a fresh tree independently.
-                            expected=None
+                            expected=field_target
                             if (auth['active'] and action=='tap' and step.get('by')=='id'
                                     and step.get('value')=='login-switch-mode' and number<len(plan_steps)):
                                 following=plan_steps[number]

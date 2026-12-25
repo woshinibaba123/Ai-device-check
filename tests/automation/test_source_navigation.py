@@ -32,6 +32,36 @@ class SourceNavigationTests(unittest.TestCase):
 
 
 class RouteReaderTests(unittest.TestCase):
+    def test_new_frame_wakes_poll_but_requires_native_confirmation(self):
+        import json
+        from unittest.mock import Mock,patch
+        from devicecheck.automation.automation import Explorer
+        from devicecheck.runtime import runtime_metrics
+        data={'route':'/settings','run':'a','route_started_us':1,'frame_ready':True}
+        reader=source_navigation.RouteReader('Android','serial','com.example',
+            lambda args:{'ok':True,'output':json.dumps(data)},'adb')
+        reader.read()
+        loading='<hierarchy><node class="android.widget.ProgressBar"/></hierarchy>'
+        ready='<hierarchy><node package="com.example" clickable="true" text="Settings"/></hierarchy>'
+        explorer=Explorer(Mock(),'s','Android',Mock(),Mock())
+        explorer.route_reader=reader
+        explorer.app_package='com.example'
+        explorer.source=Mock(side_effect=[loading,ready,ready])
+        waits=[]
+        explorer.wait_for_read=waits.append
+        data['route_started_us']=2
+        token=runtime_metrics.settled_source_reason.set('case_navigation')
+        try:
+            with patch('time.monotonic',lambda:sum(waits)):
+                self.assertEqual(explorer.settled_source(),ready)
+        finally:
+            runtime_metrics.settled_source_reason.reset(token)
+        self.assertEqual(waits[0],0)
+        self.assertEqual(explorer.source.call_count,3)
+        data.pop('frame_ready')
+        reader.read()
+        self.assertIsNone(reader.frame_token())
+
     def test_android_reads_cache_when_code_cache_missing(self):
         import json
         calls=[]

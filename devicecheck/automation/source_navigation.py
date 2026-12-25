@@ -111,13 +111,19 @@ class DeviceCheckRouteObserver extends NavigatorObserver {
     try {
       observed.add(name);
       final started=DateTime.now().microsecondsSinceEpoch;
-      File('${Directory.systemTemp.path}/devicecheck-route.json').writeAsStringSync(jsonEncode({'run':run,'route': name, 'observed': observed.toList(),'events':events}));
+      File('${Directory.systemTemp.path}/devicecheck-route.json').writeAsStringSync(jsonEncode({'run':run,'route': name, 'observed': observed.toList(),'events':events,'route_started_us':started}));
       WidgetsBinding.instance.addPostFrameCallback((_) {
         try {
           events.add({'from':allowed.contains(previous?.settings.name)?previous?.settings.name:null,'route':name,'route_started_us':started,'route_to_first_frame_ms':(DateTime.now().microsecondsSinceEpoch-started)/1000});
           if(events.length>300)events.removeAt(0);
           final file=File('${Directory.systemTemp.path}/devicecheck-route.json');
-          final current=jsonDecode(file.readAsStringSync());current['events']=events;file.writeAsStringSync(jsonEncode(current));
+          final current=jsonDecode(file.readAsStringSync());
+          if (current['run'] != run) return;
+          current['events']=events;
+          if (current['route_started_us']==started && current['route']==name && route?.isCurrent==true) {
+            current['frame_ready']=true;
+          }
+          file.writeAsStringSync(jsonEncode(current));
         } catch (_) {}
       });
     } catch (_) {}
@@ -139,6 +145,7 @@ class RouteReader:
         if not re.fullmatch(r'[\w.\-]+',bundle or ''):raise ValueError('无法确定路由观察器的 App 包名')
         self.platform=platform;self.device=device;self.bundle=bundle;self.command=command;self.adb=adb;self.observed=set()
     def read(self):
+        self.latest={}
         try:
             if self.platform=='Android':
                 base='/data/user/0/'+self.bundle
@@ -150,13 +157,23 @@ class RouteReader:
             else:
                 result=self.command(['xcrun','simctl','get_app_container',self.device,self.bundle,'data'])
                 text=(Path(result['output'])/'tmp/devicecheck-route.json').read_text() if result['ok'] else '{}'
-            data=json.loads(text);route=data.get('route','')
+            data=json.loads(text)
+            if not isinstance(data,dict):return ''
+            route=data.get('route','')
             self.latest=data
             history=data.get('observed',[])
             if isinstance(history,list):self.observed.update(r for r in history if isinstance(r,str) and r.startswith('/'))
             if route:self.observed.add(route)
             return route
         except (OSError,ValueError):return ''
+
+    def frame_token(self):
+        """Identify the current rendered route, including repeated pushes of the same name."""
+        data=getattr(self,'latest',{})
+        if (data.get('frame_ready') is True and data.get('run') and data.get('route')
+                and type(data.get('route_started_us')) is int):
+            return data['run'],data['route_started_us'],data['route']
+        return None
 
     def location_permission_request(self):
         """Read the app's latest location request evidence from its diagnostic snapshot."""

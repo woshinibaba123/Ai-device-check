@@ -558,19 +558,25 @@ class ClosedWindowTests(unittest.TestCase):
         self.assertEqual(e.call.call_count,1)
 
 class LegacyDriverDownloadTests(unittest.TestCase):
+    def test_97_uses_original_apple_silicon_archive(self):
+        self.check_archive('97.0.4692','97.0.4692.71','chromedriver_mac64_m1.zip')
+
     def test_113_uses_legacy_official_driver_distribution(self):
+        self.check_archive('113.0.5672','113.0.5672.63','chromedriver_mac_arm64.zip')
+
+    def check_archive(self,build,version,archive_name):
         import tempfile,io,zipfile,urllib.request
         from pathlib import Path
         from unittest.mock import patch
         from types import SimpleNamespace
         data=io.BytesIO()
         with zipfile.ZipFile(data,'w') as archive:archive.writestr('chromedriver',b'official-driver-test')
-        responses=[io.BytesIO(b'113.0.5672.63'),io.BytesIO(data.getvalue())]
-        with tempfile.TemporaryDirectory() as tmp,patch.object(hybrid_webview,'driver_path',return_value=None),patch.object(hybrid_webview.subprocess,'run',side_effect=[SimpleNamespace(stdout='Current WebView package (name, version): (com.google.android.webview, 113.0.5672.136)'),SimpleNamespace(stdout='ChromeDriver 113.0.5672.63 (revision)')]),patch('platform.machine',return_value='arm64'),patch.object(urllib.request,'urlopen',side_effect=responses) as fetch:
+        responses=[io.BytesIO(version.encode()),io.BytesIO(data.getvalue())]
+        with tempfile.TemporaryDirectory() as tmp,patch.object(hybrid_webview,'driver_path',return_value=None),patch.object(hybrid_webview.subprocess,'run',side_effect=[SimpleNamespace(stdout=f'Current WebView package (name, version): (com.google.android.webview, {build}.136)'),SimpleNamespace(stdout=f'ChromeDriver {version} (revision)')]),patch('platform.machine',return_value='arm64'),patch.object(urllib.request,'urlopen',side_effect=responses) as fetch:
             result=hybrid_webview.ensure_driver(tmp,'emulator-5554',lambda _:None)
             self.assertTrue(Path(result).exists())
-            self.assertEqual(fetch.call_args_list[0].args[0],'https://chromedriver.storage.googleapis.com/LATEST_RELEASE_113.0.5672')
-            self.assertEqual(fetch.call_args_list[1].args[0],'https://chromedriver.storage.googleapis.com/113.0.5672.63/chromedriver_mac_arm64.zip')
+            self.assertEqual(fetch.call_args_list[0].args[0],'https://chromedriver.storage.googleapis.com/LATEST_RELEASE_'+build)
+            self.assertEqual(fetch.call_args_list[1].args[0],f'https://chromedriver.storage.googleapis.com/{version}/{archive_name}')
 
 class DebugOverlayTests(unittest.TestCase):
     def test_only_known_vconsole_launcher_is_hidden(self):

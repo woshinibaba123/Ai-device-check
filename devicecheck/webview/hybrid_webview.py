@@ -69,7 +69,11 @@ def ensure_driver(root,device,log):
         with urllib.request.urlopen('https://chromedriver.storage.googleapis.com/LATEST_RELEASE_'+build,timeout=25) as response:
             version=response.read(128).decode().strip()
         if not re.fullmatch(re.escape(build)+r'\.\d+',version):raise RuntimeError('旧版驱动版本信息无效')
-        archive_name='chromedriver_win32.zip' if os.name=='nt' else ('chromedriver_mac_arm64.zip' if platform.machine()=='arm64' else 'chromedriver_mac64.zip')
+        if target=='win64':archive_name='chromedriver_win32.zip'
+        elif target=='mac-arm64':
+            # Google renamed the Apple Silicon archive in ChromeDriver 106.
+            archive_name='chromedriver_mac64_m1.zip' if int(build.split('.')[0])<106 else 'chromedriver_mac_arm64.zip'
+        else:archive_name='chromedriver_mac64.zip'
         url='https://chromedriver.storage.googleapis.com/'+version+'/'+archive_name
         member=host_runtime.executable('chromedriver')
     else:
